@@ -5,7 +5,7 @@ self.addEventListener('install', e => { e.waitUntil(caches.open(V).then(c => c.a
 self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== V).map(k => caches.delete(k)))).then(() => self.clients.claim())); });
 self.addEventListener('fetch', e => {
   const u = new URL(e.request.url);
-  if (e.request.method !== 'GET' || u.pathname.includes('/rest/v1/')) return;
+  if (e.request.method !== 'GET' || u.pathname.includes('/rest/v1/') || u.pathname.includes('/functions/v1/') || u.pathname.includes('/api/')) return;
   if (e.request.mode === 'navigate') {
     e.respondWith(fetch(e.request).then(r => { caches.open(V).then(c => c.put('index.html', r.clone())); return r; }).catch(() => caches.match('index.html')));
     return;

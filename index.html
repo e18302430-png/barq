@@ -266,7 +266,9 @@ const ERR={AUTH:'انتهت الجلسة، ادخل تاني',FORBIDDEN:'مش م
 const errMsg=e=>ERR[e?.message]||ERR[e]||'حصلت مشكلة، جرّب تاني';
 
 /* =================== الاتصال بـ Supabase =================== */
-const cfg=()=>{const u=(CONFIG.SUPABASE_URL||LS.get('barq-cfg')?.url||'').replace(/\/+$/,''),k=CONFIG.SUPABASE_KEY||LS.get('barq-cfg')?.key||'';return{u,k}};
+let RCFG={};
+const cfg=()=>{const u=(CONFIG.SUPABASE_URL||RCFG.url||LS.get('barq-cfg')?.url||'').replace(/\/+$/,''),k=CONFIG.SUPABASE_KEY||RCFG.key||LS.get('barq-cfg')?.key||'';return{u,k}};
+async function loadCfg(){if(CONFIG.SUPABASE_URL&&CONFIG.SUPABASE_KEY)return;try{const r=await fetch('api/config',{cache:'no-store'});if(r.ok){RCFG=await r.json();LS.set('barq-rcfg',RCFG)}}catch(e){}if(!RCFG.url)RCFG=LS.get('barq-rcfg',{})||{}}
 async function api(fn,args={}){
   const{u,k}=cfg();const h={'apikey':k,'Content-Type':'application/json'};if(k.startsWith('eyJ'))h.Authorization='Bearer '+k;
   let r;try{r=await fetch(u+'/rest/v1/rpc/'+fn,{method:'POST',headers:h,body:JSON.stringify(args)})}catch(e){throw new Error('NET')}
@@ -339,7 +341,7 @@ function setSession(r){S.token=r.token;S.user=r.user;LS.set('barq-token',r.token
 
 /* =================== شاشة الإعداد (لو الربط مش متحط) =================== */
 function vConfig(){
-  $('#app').innerHTML=`<div class="wrap stack"><div class="hello">${BOLT}<h1>اربط برق بقاعدة البيانات</h1><p style="margin:6px 0 0;opacity:.9">حط رابط مشروع Supabase والمفتاح العام جوه ملف index.html في أول الملف (CONFIG). للتجربة بس، تقدر تكتبهم هنا وهيتحفظوا على الجهاز ده.</p></div>
+  $('#app').innerHTML=`<div class="wrap stack"><div class="hello">${BOLT}<h1>اربط برق بقاعدة البيانات</h1><p style="margin:6px 0 0;opacity:.9">حط SUPABASE_URL وSUPABASE_KEY في Vercel ← Settings ← Environment Variables، وبعدين اعمل Redeploy. للتجربة بس، تقدر تكتبهم هنا وهيتحفظوا على الجهاز ده.</p></div>
     <form class="card stack" id="cf"><label class="f">Project URL<input id="cu" dir="ltr" placeholder="https://xxxx.supabase.co" required></label><label class="f">anon / publishable key<input id="ck" dir="ltr" required></label><button class="btn big">حفظ وتجربة الاتصال</button><p class="err" id="ce"></p></form></div>`;
   $('#cf').onsubmit=async e=>{e.preventDefault();LS.set('barq-cfg',{url:$('#cu').value.trim(),key:$('#ck').value.trim()});try{await api('setup_status');render(true)}catch(er){LS.set('barq-cfg',null);$('#ce').textContent='الاتصال فشل. اتأكد من الرابط والمفتاح، وإنك شغّلت ملف schema.sql'}};
 }
@@ -871,7 +873,7 @@ function aSettings(){
     <form class="card stack" id="sf"><h3>الشركة</h3><label class="f">اسم الشركة<input name="company" value="${esc(s.company)}"></label>
       <label class="f">الإيراد من كل طرد اتسلّم (ر.س)<input name="rev" inputmode="decimal" value="${esc(s.rev)}"></label><button class="btn" type="submit">حفظ</button></form>
     <div class="stack"><div class="card stack"><h3>حسابي</h3><div>${esc(S.user.name)} · <span dir="ltr">${esc(S.user.phone)}</span></div><button class="btn" id="cp">${I.lock} تغيير كلمة السر</button></div>
-      <div class="card stack"><h3>صحة قاعدة البيانات</h3><div class="perm">${I.ok}<b>آخر تحديث تلقائي</b><span class="${hb?.at&&Date.now()-T(hb.at)<36*3600000?'pill p-ok':'pill p-bad'}">${hb?.at?ago(hb.at):'لسه ما اشتغلش'}</span></div><p class="sm mut" style="margin:0">التحديث اليومي بيمنع Supabase المجاني من إيقاف القاعدة. لو بقاله أكتر من يوم ونص، راجع GitHub Actions.</p></div></div></div>
+      <div class="card stack"><h3>صحة قاعدة البيانات</h3><div class="perm">${I.ok}<b>آخر تحديث تلقائي</b><span class="${hb?.at&&Date.now()-T(hb.at)<36*3600000?'pill p-ok':'pill p-bad'}">${hb?.at?ago(hb.at):'لسه ما اشتغلش'}</span></div><p class="sm mut" style="margin:0">التحديث اليومي بيمنع Supabase المجاني من إيقاف القاعدة. لو بقاله أكتر من يوم ونص، راجع Cron Jobs في Vercel.</p></div></div></div>
     <div class="card stack danger" style="margin-top:14px;max-width:720px"><h3 style="color:var(--bad)">حذف كل البيانات</h3><p class="mut" style="margin:0">بيمسح كل الأيام والطرود والقيود والتقفيلات والعهد ومواقع العملاء. حسابات المديرين بتفضل. مش هينفع ترجعها.</p>
       <label class="f" style="display:flex;gap:10px;align-items:center"><input type="checkbox" id="wd" style="width:24px;min-height:24px"> امسح حسابات المناديب كمان</label>
       <label class="f">اكتب كلمة «احذف» للتأكيد<input id="wc"></label><button class="red" id="wb">حذف كل البيانات</button></div>`;
@@ -880,7 +882,7 @@ function aSettings(){
   $('#wb').onclick=async()=>{try{await api('admin_wipe',{p_token:S.token,p_confirm:$('#wc').value.trim(),p_drivers:$('#wd').checked});document.activeElement.blur();toast('اتمسح كل شيء');refresh()}catch(e){toast(errMsg(e))}};
 }
 
-render(true);
+loadCfg().then(()=>render(true));
 }
 </script>
 </body>
