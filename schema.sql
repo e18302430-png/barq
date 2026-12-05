@@ -153,9 +153,24 @@ create table if not exists public.handovers(
 );
 create index if not exists handovers_driver_idx on public.handovers(driver_id);
 
+-- كشف الرواتب الشهري: الإدارة بتحدد الراتب في آخر الشهر، والباقي بيتجمّع تلقائي
+create table if not exists public.payroll(
+  month text not null check (month ~ '^\d{4}-\d{2}$'),
+  driver_id uuid not null references public.users(id) on delete cascade,
+  salary numeric not null default 0, bonus numeric not null default 0, deduction numeric not null default 0,
+  note text not null default '',
+  status text not null default 'draft' check (status in ('draft','approved','paid')),
+  paid_at timestamptz, updated_at timestamptz not null default now(),
+  primary key(month, driver_id)
+);
+create table if not exists public.payroll_month(
+  month text primary key check (month ~ '^\d{4}-\d{2}$'),
+  revenue numeric, note text not null default '', updated_at timestamptz not null default now()
+);
+
 -- قفل كل الجداول: لا قراءة ولا كتابة مباشرة من التطبيق
 do $$ declare t text; begin
-  foreach t in array array['users','sessions','runs','locations','customers','ledger','closings','messages','settings','heartbeat','places','handovers'] loop
+  foreach t in array array['users','sessions','runs','locations','customers','ledger','closings','messages','settings','heartbeat','places','handovers','payroll','payroll_month'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('revoke all on public.%I from anon, authenticated', t);
   end loop;
@@ -346,6 +361,7 @@ declare u public.users := barq_private.auth(p_token, 'driver');
 begin
   return json_build_object('custody', barq_private.custody(u.id), 'statement', barq_private.statement(u.id),
     'handovers', coalesce((select json_agg(h order by h.created_at desc) from (select id,amount,method,note,status,received,created_at,decided_at from public.handovers where driver_id = u.id order by created_at desc limit 20) h), '[]'::json),
+    'payslips', coalesce((select json_agg(barq_private.payslip(u.id, p.month) order by p.month desc) from (select month from public.payroll where driver_id = u.id and status in ('approved','paid') order by month desc limit 12) p), '[]'::json),
     'runs', coalesce((select json_agg(json_build_object('day',day,'total',total,'ok',ok,'fail',fail,'cod_cash',cod_cash,'cod_card',cod_card,'km',km,'closed',closed) order by day desc)
        from (select * from public.runs where driver_id = u.id order by day desc limit 30) r), '[]'::json),
     'closings', coalesce((select json_agg(c order by created_at desc) from (select day,expected,received,diff,writeoff,note,created_at from public.closings where driver_id = u.id order by created_at desc limit 30) c), '[]'::json));
@@ -495,12 +511,74 @@ declare u public.users := barq_private.auth(p_token, 'admin');
 begin
   if p_confirm <> 'احذف' then return json_build_object('error','CONFIRM'); end if;
   delete from public.closings where true; delete from public.ledger where true; delete from public.messages where true;
-  delete from public.handovers where true; delete from public.runs where true; delete from public.locations where true; delete from public.customers where true; delete from public.label_usage where true;
+  delete from public.handovers where true; delete from public.payroll where true; delete from public.payroll_month where true; delete from public.runs where true; delete from public.locations where true; delete from public.customers where true; delete from public.label_usage where true;
   if p_drivers then delete from public.users where role = 'driver'; end if;
   return json_build_object('ok', true);
 end $$;
 
 
+
+-- ---------- الرواتب ----------
+-- كل أرقام الشهر لمندوب واحد: أيام الشغل والطرود والسلف والمكافآت والخصومات وراتبه المحفوظ
+create or replace function barq_private.payslip(p_driver uuid, p_month text) returns json
+language sql stable as $$
+  with b as (select to_date(p_month || '-01','YYYY-MM-DD') as d0, (to_date(p_month || '-01','YYYY-MM-DD') + interval '1 month')::date as d1),
+  r as (select count(*) as days, coalesce(sum(ok),0) as ok, coalesce(sum(total),0) as total, coalesce(sum(fail),0) as fail,
+          coalesce(sum(km),0) as km, coalesce(sum(cod_cash),0) as cod_cash
+        from public.runs, b where driver_id = p_driver and day >= b.d0 and day < b.d1),
+  l as (select coalesce(sum(amount) filter (where type='advance'),0) as adv, coalesce(sum(amount) filter (where type='bonus'),0) as bonus_l,
+          coalesce(sum(amount) filter (where type='deduction'),0) as ded_l
+        from public.ledger, b where driver_id = p_driver and day >= b.d0 and day < b.d1)
+  select json_build_object('month', p_month, 'driver_id', p_driver, 'days', r.days, 'ok', r.ok, 'total', r.total, 'fail', r.fail, 'km', r.km, 'cod_cash', r.cod_cash,
+    'adv', l.adv, 'bonus_l', l.bonus_l, 'ded_l', l.ded_l,
+    'salary', p.salary, 'bonus', coalesce(p.bonus,0), 'deduction', coalesce(p.deduction,0), 'note', coalesce(p.note,''),
+    'status', coalesce(p.status,'draft'), 'paid_at', p.paid_at, 'saved', p.driver_id is not null,
+    'prev_salary', (select q.salary from public.payroll q where q.driver_id = p_driver and q.month < p_month and q.salary > 0 order by q.month desc limit 1),
+    'net', coalesce(p.salary,0) + coalesce(p.bonus,0) + l.bonus_l - coalesce(p.deduction,0) - l.ded_l - l.adv)
+  from r, l left join public.payroll p on p.driver_id = p_driver and p.month = p_month $$;
+
+create or replace function public.admin_payroll(p_token uuid, p_month text) returns json
+language plpgsql security definer set search_path = public as $$
+declare u public.users := barq_private.auth(p_token, 'admin'); d0 date; d1 date;
+begin
+  if p_month !~ '^\d{4}-\d{2}$' then return json_build_object('error','MONTH'); end if;
+  d0 := to_date(p_month || '-01','YYYY-MM-DD'); d1 := (d0 + interval '1 month')::date;
+  return json_build_object('month', p_month,
+    'meta', (select row_to_json(m) from public.payroll_month m where month = p_month),
+    'expenses', (select coalesce(sum(amount),0) from public.ledger where type = 'expense' and day >= d0 and day < d1),
+    'rows', coalesce((select json_agg(barq_private.payslip(us.id, p_month)::jsonb || jsonb_build_object('name', us.name, 'phone', us.phone,
+          'active', us.active, 'deleted', us.deleted_at is not null, 'custody', barq_private.custody(us.id)) order by us.name)
+      from public.users us where us.role = 'driver' and (us.deleted_at is null
+        or exists(select 1 from public.runs r where r.driver_id = us.id and r.day >= d0 and r.day < d1)
+        or exists(select 1 from public.payroll p where p.driver_id = us.id and p.month = p_month))), '[]'::json));
+end $$;
+
+create or replace function public.admin_payroll_save(p_token uuid, p_month text, p_driver uuid, p_salary numeric, p_bonus numeric,
+  p_deduction numeric, p_note text, p_status text) returns json
+language plpgsql security definer set search_path = public as $$
+declare u public.users := barq_private.auth(p_token, 'admin');
+begin
+  if p_month !~ '^\d{4}-\d{2}$' then return json_build_object('error','MONTH'); end if;
+  if coalesce(p_salary,0) < 0 or coalesce(p_bonus,0) < 0 or coalesce(p_deduction,0) < 0 then return json_build_object('error','AMOUNT'); end if;
+  if not exists(select 1 from public.users where id = p_driver and role = 'driver') then return json_build_object('error','NOTFOUND'); end if;
+  insert into public.payroll(month, driver_id, salary, bonus, deduction, note, status, paid_at, updated_at)
+  values (p_month, p_driver, coalesce(p_salary,0), coalesce(p_bonus,0), coalesce(p_deduction,0), coalesce(p_note,''),
+    coalesce(p_status,'draft'), case when p_status = 'paid' then now() end, now())
+  on conflict (month, driver_id) do update set salary = excluded.salary, bonus = excluded.bonus, deduction = excluded.deduction,
+    note = excluded.note, status = excluded.status,
+    paid_at = case when excluded.status = 'paid' then coalesce(payroll.paid_at, now()) else null end, updated_at = now();
+  return json_build_object('ok', true, 'slip', barq_private.payslip(p_driver, p_month));
+end $$;
+
+create or replace function public.admin_payroll_month(p_token uuid, p_month text, p_revenue numeric, p_note text) returns json
+language plpgsql security definer set search_path = public as $$
+declare u public.users := barq_private.auth(p_token, 'admin');
+begin
+  if p_month !~ '^\d{4}-\d{2}$' then return json_build_object('error','MONTH'); end if;
+  insert into public.payroll_month(month, revenue, note) values (p_month, p_revenue, coalesce(p_note,''))
+  on conflict (month) do update set revenue = excluded.revenue, note = excluded.note, updated_at = now();
+  return json_build_object('ok', true);
+end $$;
 
 -- ---------- الإصدار 2: الذاكرة الذكية للعملاء والأحياء ----------
 -- يحفظ بيانات العميل وعنوانه وموقعه، ويعلّم موقع الحي من مكان التسليم الفعلي
@@ -662,7 +740,8 @@ do $$ declare f record; begin
            'set_onboarded','keepalive','driver_today','driver_save','driver_loc','driver_customer','driver_lookup','driver_history',
            'driver_messages','admin_overview','admin_run','admin_statement','admin_save_user','admin_ledger_add','admin_ledger_del',
            'admin_close','admin_settings','admin_message','admin_wipe','label_quota',
-           'driver_remember','driver_place','driver_check','driver_handover','admin_handover','admin_user_active','admin_user_delete','admin_find') loop
+           'driver_remember','driver_place','driver_check','driver_handover','admin_handover','admin_user_active','admin_user_delete','admin_find',
+           'admin_payroll','admin_payroll_save','admin_payroll_month') loop
     execute format('revoke all on function %s from public', f.sig);
     execute format('grant execute on function %s to anon, authenticated', f.sig);
   end loop;
