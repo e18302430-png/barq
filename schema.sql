@@ -378,7 +378,8 @@ begin
     'ledger', coalesce((select json_agg(l order by l.created_at desc) from public.ledger l where day >= p_from), '[]'::json),
     'custody', coalesce((select json_object_agg(x.id, barq_private.custody(x.id)) from public.users x where role='driver'), '{}'::json),
     'closings', coalesce((select json_agg(c order by c.created_at desc) from public.closings c where day >= p_from), '[]'::json),
-    'handovers', coalesce((select json_agg(h order by h.created_at desc) from public.handovers h where status = 'pending' or created_at >= p_from), '[]'::json));
+    'handovers', coalesce((select json_agg(h order by h.created_at desc) from public.handovers h where status = 'pending' or created_at >= p_from), '[]'::json),
+    'places', coalesce((select json_agg(json_build_object('k',k,'lat',lat,'lng',lng,'n',n)) from public.places), '[]'::json));
 end $$;
 
 create or replace function public.admin_run(p_token uuid, p_id uuid) returns json

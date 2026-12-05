@@ -196,6 +196,9 @@ details summary{cursor:pointer;font-weight:600;color:var(--pri);padding:6px 0}
 #map{height:460px;border-radius:18px;overflow:hidden;z-index:1;background:var(--soft)}
 .mk{width:38px;height:38px;border-radius:50%;border:3px solid #fff;display:grid;place-items:center;color:#fff;font-weight:700;font-size:13px;box-shadow:0 4px 12px rgba(0,0,0,.3);font-family:"IBM Plex Sans Arabic",sans-serif}
 .mk.stale{opacity:.55}
+.mk.s{width:28px;height:28px;font-size:12px;border-width:2px}.mk.cur{width:36px;height:36px;font-size:15px;border:3px solid #d4ff3a;box-shadow:0 0 0 4px #1f4fff55}
+.zplan{list-style:none;margin:0;padding:0;display:grid;gap:6px}.zplan li{display:flex;align-items:center;gap:10px;padding:8px 12px;border-radius:14px;background:var(--soft);border:1px solid var(--line)}.zplan li b.k{flex:none;width:28px;height:28px;border-radius:9px;color:#fff;display:grid;place-items:center;font-size:14px}.zplan li.now{border-color:var(--pri);background:var(--pri2)}
+.zh{display:flex;align-items:center;gap:8px;font-weight:700;margin-top:6px;padding:4px 2px}
 .feed{list-style:none;margin:0;padding:0;display:grid;gap:6px;max-height:300px;overflow:auto}
 .feed li{display:flex;gap:10px;font-size:14px;padding:8px 10px;border-radius:12px;background:var(--soft)}
 .alerts{list-style:none;margin:0;padding:0;display:grid;gap:8px}
@@ -491,48 +494,127 @@ function geo(p){if(p.lat&&p.lng)return{lat:+p.lat,lng:+p.lng};const c=CITY[p.cit
   let h=0;for(const ch of (p.street||'')+(p.bno||'')+(p.short||'')+p.phone)h=(h*31+ch.charCodeAt(0))>>>0;const sp=pl?.006:.03;return{lat:b.lat+((h%97)/97-.5)*sp,lng:b.lng+(((h>>8)%89)/89-.5)*sp}}
 const approx=p=>!(p.lat&&p.lng)&&!(p.dist&&PLACES[pkey(p.city,p.dist)]);
 // يجيب مكان الأحياء الجديدة من الخريطة مرة واحدة ويحفظها للكل
-async function geocodeMissing(ps,onp){
-  const need=[...new Map(ps.filter(p=>!(p.lat&&p.lng)&&p.dist&&p.city&&!PLACES[pkey(p.city,p.dist)]).map(p=>[pkey(p.city,p.dist),p])).values()].slice(0,8);
+const GEOFAIL=new Set();
+async function geocodeMissing(ps,onp,max=8){
+  const need=[...new Map(ps.filter(p=>!(p.lat&&p.lng)&&p.dist&&p.city&&!PLACES[pkey(p.city,p.dist)]&&!GEOFAIL.has(pkey(p.city,p.dist))).map(p=>[pkey(p.city,p.dist),p])).values()].slice(0,max);
   for(let i=0;i<need.length;i++){const p=need[i],k=pkey(p.city,p.dist),c=CITY[p.city];onp&&onp(i+1,need.length);
     try{const r=await fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=3&countrycodes=sa&accept-language=ar&q='+encodeURIComponent(`${p.dist}، ${p.city}، السعودية`),{signal:AbortSignal.timeout(7000)});
       const j=await r.json();const g=(j||[]).find(x=>!['city','town','state','country','province','county','region'].includes(x.addresstype));
-      if(g){const pt={lat:+g.lat,lng:+g.lon};if(!c||km(c,pt)<45){PLACES[k]={...pt,n:0};api('driver_place',{p_token:S.token,p_k:k,p_city:p.city,p_dist:p.dist,p_lat:pt.lat,p_lng:pt.lng}).catch(()=>{})}}}catch(e){}
+      let okp=false;if(g){const pt={lat:+g.lat,lng:+g.lon};if(!c||km(c,pt)<45){okp=true;PLACES[k]={...pt,n:0};api('driver_place',{p_token:S.token,p_k:k,p_city:p.city,p_dist:p.dist,p_lat:pt.lat,p_lng:pt.lng}).catch(()=>{})}}if(!okp)GEOFAIL.add(k)}catch(e){}
     if(i<need.length-1)await sleep(1100)}
 }
-// مصفوفة وقت السواقة الحقيقي بين كل النقط (من خرائط الطرق)، ولو مفيش نت بنقدّر بالمسافة
-async function matrix(pts){
-  if(pts.length>2&&pts.length<=100){try{const co=pts.map(p=>(+p.lng).toFixed(5)+','+(+p.lat).toFixed(5)).join(';');
-    const r=await fetch(`https://router.project-osrm.org/table/v1/driving/${co}?annotations=duration,distance`,{signal:AbortSignal.timeout(9000)});const j=await r.json();
-    if(j.code=='Ok'&&j.durations&&j.distances)return{t:j.durations.map(w=>w.map(x=>x==null?1e5:x/60*1.15)),d:j.distances.map(w=>w.map(x=>x==null?1e4:x/1000)),road:true}}catch(e){}}
-  const d=pts.map(a=>pts.map(b=>km(a,b)));return{d,t:d.map(w=>w.map(x=>x/32*60)),road:false}}
-// أقصر مسار: أقرب جار + 2-opt + Or-opt على الوقت الحقيقي
-function solve(T){const n=T.length-1;if(n<1)return[];const t0=performance.now();
-  const cost=o=>{let c=0,p=0;for(const i of o){c+=T[p][i];p=i}return c};
+// بيحدد أماكن الأحياء في الخلفية والمندوب لسه بيصوّر، عشان الترتيب يبقى جاهز وسريع
+function geoBg(){if(geoBg.busy||!R)return;geoBg.busy=1;geocodeMissing(R.parcels.filter(p=>!p.rd),null,40).finally(()=>{geoBg.busy=0;if(R?.parcels.some(p=>!p.rd&&!(p.lat&&p.lng)&&p.dist&&p.city&&!PLACES[pkey(p.city,p.dist)]&&!GEOFAIL.has(pkey(p.city,p.dist))))setTimeout(geoBg,1200)})}
+// مصفوفة وقت السواقة الحقيقي بين كل النقط (من خرائط الطرق). أكتر من 100 نقطة؟ بنقسمها بلوكات.
+// اللي ما يجيش من الخرائط بنقدّره بنسبة الطرق الحقيقية للمسافة المباشرة في نفس المنطقة
+async function matrix(pts,onp){
+  const n=pts.length,hv=pts.map(a=>pts.map(b=>km(a,b))),T=hv.map(r=>r.map(()=>null)),D=hv.map(r=>r.map(()=>null));let ok=0;
+  if(n>2){const fmt=p=>(+p.lng).toFixed(5)+','+(+p.lat).toFixed(5),CH=n<=100?n:50,ch=[];for(let i=0;i<n;i+=CH)ch.push([...Array(Math.min(CH,n-i))].map((_,k)=>i+k));
+    let done=0;const tot=ch.length**2;
+    for(const A of ch)for(const B of ch){done++;if(tot>1&&onp)onp(done,tot);const ids=A===B?A:A.concat(B);
+      let q=`https://router.project-osrm.org/table/v1/driving/${ids.map(i=>fmt(pts[i])).join(';')}?annotations=duration,distance`;
+      if(A!==B)q+=`&sources=${A.map((_,k)=>k).join(';')}&destinations=${B.map((_,k)=>A.length+k).join(';')}`;
+      try{const r=await fetch(q,{signal:AbortSignal.timeout(10000)});const j=await r.json();if(j.code!='Ok')throw 0;
+        A.forEach((a,x)=>B.forEach((b,y)=>{const t=j.durations?.[x]?.[y],d=j.distances?.[x]?.[y];if(t!=null){T[a][b]=t/60*1.15;D[a][b]=d/1000}}));ok++}catch(e){}}}
+  const med=(f)=>{const r=[];for(let a=0;a<n;a++)for(let b=0;b<n;b++)if(a!=b&&T[a][b]!=null&&hv[a][b]>.3)r.push(f(a,b));r.sort((x,y)=>x-y);return r.length?r[r.length>>1]:null};
+  const tr=med((a,b)=>T[a][b]/hv[a][b])||60/32,dr=med((a,b)=>D[a][b]/hv[a][b])||1;
+  for(let a=0;a<n;a++)for(let b=0;b<n;b++){if(a==b){T[a][b]=0;D[a][b]=0}else if(T[a][b]==null){T[a][b]=hv[a][b]*tr;D[a][b]=hv[a][b]*dr}}
+  return{t:T,d:D,road:ok>0}}
+/*ROUTE-CORE*/
+// محرك المسارات: مسار مفتوح يبدأ من مكان المندوب (النقطة 0) ويعدّي على كل العناوين مرة واحدة بأقل وقت.
+// 1) أقرب جار كبداية  2) تحسين 2-opt و Or-opt بحساب سريع (O(1) لكل حركة) يدعم الشوارع الاتجاه الواحد
+// 3) بحث متكرر (ILS) بهزّة double-bridge لحد ما الوقت المسموح يخلص  4) غرامة على الخروج من حي والرجوع له
+function routeCost(C,o){let c=0,p=0;for(const i of o){c+=C[p][i];p=i}return c}
+function routeLS(C,o,deadline){
+  const n=o.length;if(n<2)return o;let seq=[0,...o];const F=new Float64Array(n+1),B=new Float64Array(n+1);
+  const pre=()=>{for(let k=0;k<n;k++){F[k+1]=F[k]+C[seq[k]][seq[k+1]];B[k+1]=B[k]+C[seq[k+1]][seq[k]]}};pre();
+  let imp=true,guard=0;
+  while(imp&&guard++<500){imp=false;if(performance.now()>deadline)break;
+    // 2-opt: اقلب جزء من المسار
+    for(let i=1;i<n&&!imp;i++){const a=seq[i-1];for(let j=i+1;j<=n;j++){const nx=j<n?seq[j+1]:-1;
+      const old=C[a][seq[i]]+(F[j]-F[i])+(nx>=0?C[seq[j]][nx]:0),nw=C[a][seq[j]]+(B[j]-B[i])+(nx>=0?C[seq[i]][nx]:0);
+      if(nw<old-1e-7){const r=seq.slice(i,j+1).reverse();seq.splice(i,j-i+1,...r);pre();imp=true;break}}}
+    if(imp)continue;
+    // Or-opt: انقل 1 لـ 3 عناوين (أو حي صغير) لمكان أحسن، عادي أو مقلوب
+    for(let L=1;L<=3&&!imp;L++)for(let i=1;i+L-1<=n&&!imp;i++){const e=i+L-1,pv=seq[i-1],f=seq[i],l=seq[e],nx=e<n?seq[e+1]:-1;
+      const gain=C[pv][f]+(nx>=0?C[l][nx]-C[pv][nx]:0),inF=F[e]-F[i],inB=B[e]-B[i];
+      for(let p=0;p<=n;p++){if(p>=i-1&&p<=e)continue;const u=seq[p],v=p<n?seq[p+1]:-1;
+        const addF=C[u][f]+(v>=0?C[l][v]-C[u][v]:0),addR=C[u][l]+(v>=0?C[f][v]-C[u][v]:0)+(inB-inF);
+        const best=Math.min(addF,addR);if(best<gain-1e-7){let seg=seq.slice(i,e+1);if(addR<addF)seg.reverse();const rest=seq.slice(0,i).concat(seq.slice(e+1));const q=p<i?p+1:p+1-L;rest.splice(q,0,...seg);seq=rest;pre();imp=true;break}}}
+  }
+  return seq.slice(1);
+}
+// الحل الأمثل بالظبط (Held-Karp) لحد 13 عنوان
+function exactRoute(C){const n=C.length-1,N=1<<n,dp=new Float64Array(N*n).fill(Infinity),par=new Int8Array(N*n).fill(-1);
+  for(let j=0;j<n;j++)dp[(1<<j)*n+j]=C[0][j+1];
+  for(let m=1;m<N;m++)for(let j=0;j<n;j++){const v=dp[m*n+j];if(v===Infinity||!(m>>j&1))continue;for(let k=0;k<n;k++){if(m>>k&1)continue;const mm=m|1<<k,w=v+C[j+1][k+1];if(w<dp[mm*n+k]){dp[mm*n+k]=w;par[mm*n+k]=j}}}
+  let m=N-1,j=0;for(let k=1;k<n;k++)if(dp[m*n+k]<dp[m*n+j])j=k;const o=[];while(j>=0){o.push(j+1);const pj=par[m*n+j];m&=~(1<<j);j=pj}return o.reverse()}
+function planRoute(C,ms){
+  const n=C.length-1;if(n<1)return[];if(n==1)return[1];if(n<=13)return exactRoute(C);const t0=performance.now(),deadline=t0+(ms||1500);
   const left=new Set([...Array(n)].map((_,i)=>i+1)),o=[];let cur=0;
-  while(left.size){let b=-1,bd=Infinity;for(const i of left)if(T[cur][i]<bd){bd=T[cur][i];b=i}o.push(b);left.delete(b);cur=b}
-  let best=cost(o),imp=true;
-  while(imp&&performance.now()-t0<2500){imp=false;
-    for(let i=0;i<n-1;i++)for(let k=i+1;k<n;k++){const c=o.slice(0,i).concat(o.slice(i,k+1).reverse(),o.slice(k+1)),v=cost(c);if(v<best-1e-9){o.splice(0,n,...c);best=v;imp=true}}
-    for(let L=1;L<=3;L++)for(let i=0;i+L<=n;i++){const seg=o.slice(i,i+L),rest=o.slice(0,i).concat(o.slice(i+L));
-      for(let j=0;j<=rest.length;j++){if(j==i)continue;const c=rest.slice(0,j).concat(seg,rest.slice(j)),v=cost(c);if(v<best-1e-9){o.splice(0,n,...c);best=v;imp=true;break}}}}
-  return o}
+  while(left.size){let b=-1,bd=Infinity;for(const i of left)if(C[cur][i]<bd){bd=C[cur][i];b=i}o.push(b);left.delete(b);cur=b}
+  let best=routeLS(C,o,deadline),bc=routeCost(C,best),cur2=best,cc=bc,stale=0;
+  while(performance.now()<deadline&&stale<n*25){
+    let t;if(Math.random()<.6){const a=Math.floor(Math.random()*(n-2)),b=a+1+Math.floor(Math.random()*(n-a-1)),c=b+1+Math.floor(Math.random()*(n-b));
+      t=cur2.slice(0,a).concat(cur2.slice(b,c),cur2.slice(a,b),cur2.slice(c))}
+    else{const L=2+Math.floor(Math.random()*Math.min(8,n-1)),a=Math.floor(Math.random()*(n-L+1));t=cur2.slice();const seg=t.splice(a,L);const q=Math.floor(Math.random()*(t.length+1));t.splice(q,0,...(Math.random()<.5?seg.reverse():seg))}
+    const r=routeLS(C,t,deadline),rc=routeCost(C,r);
+    if(rc<cc+1e-7||Math.random()<.03){cur2=r;cc=rc}
+    if(rc<bc-1e-7){best=r;bc=rc;stale=0}else stale++;
+    if(stale%(n*5)==n*5-1){cur2=best;cc=bc}}
+  return best}
+// عدد مرات الرجوع لحي اتزار قبل كده
+function zoneReturns(o,zone){const seen=new Set();let last=null,ret=0;for(const i of o){const z=zone[i];if(z==null){continue}if(z!==last){if(seen.has(z))ret++;seen.add(z);last=z}}return ret}
+// غرامة الخروج من حي: بتخلي برق يخلّص الحي كله قبل ما يروح اللي بعده
+function zoneMatrix(T,zone,P){return T.map((row,i)=>row.map((x,j)=>x+(i&&j&&zone[i]!=null&&zone[j]!=null&&zone[i]!==zone[j]?P:0)))}
+/*/ROUTE-CORE*/
+
 const STOP=4;// دقايق متوسط التسليم عند كل عنوان
 async function optimize(onp,pendingOnly){
+  const say=t=>onp&&onp(t);
   const resume=pendingOnly||R.parcels.some(p=>p.st!='p');// بعد ما بدأ التوصيل: نرتّب الباقي بس ونحافظ على أرقام الطرود
   const idx=R.parcels.map((p,i)=>i).filter(i=>!resume||R.parcels[i].st=='p');if(!idx.length)return;
-  if(!pendingOnly){onp&&onp('بفتكر العملاء…');await enrich(idx.map(i=>R.parcels[i]))}
-  onp&&onp('بحدد أماكن الأحياء…');await geocodeMissing(idx.map(i=>R.parcels[i]),(i,n)=>onp&&onp(`بحدد أماكن الأحياء ${i}/${n}…`));
-  const pts=idx.map(i=>geo(R.parcels[i]));const g=GPS.fresh();
-  const start=g||{lat:pts.reduce((a,p)=>a+p.lat,0)/pts.length,lng:pts.reduce((a,p)=>a+p.lng,0)/pts.length};
-  onp&&onp('بحسب أسرع طريق…');const M=await matrix([start,...pts]);
-  const o=solve(M.t).map(k=>idx[k-1]);const pos=new Map(idx.map((v,k)=>[v,k+1]));
-  const leg=(ord,X)=>{let s=0,p=0;for(const i of ord){const q=pos.get(i);s+=X[p][q];p=q}return s};
-  const stops=new Set(o.map(i=>bkey(R.parcels[i]))).size;
+  if(!pendingOnly){say('بفتكر العملاء…');await enrich(idx.map(i=>R.parcels[i]))}
+  while(geoBg.busy)await sleep(200);say('بحدد أماكن الأحياء…');await geocodeMissing(idx.map(i=>R.parcels[i]),(i,n)=>say(`بحدد أماكن الأحياء ${i}/${n}…`),20);
+  // الطرود اللي في نفس العمارة أو نفس اللوكيشن = وقفة واحدة
+  const G=new Map();for(const i of idx){const p=R.parcels[i],k=bkey(p);if(!G.has(k))G.set(k,{ids:[],pt:geo(p),z:p.dist?pkey(p.city,p.dist):null,d:p.dist||'',c:p.city||''});G.get(k).ids.push(i)}
+  const nodes=[...G.values()],N=nodes.length,g=GPS.fresh();
+  const start=g||(resume&&R.parcels.filter(p=>p.dlat).sort((a,b)=>b.at-a.at)[0]?(x=>({lat:x.dlat,lng:x.dlng}))(R.parcels.filter(p=>p.dlat).sort((a,b)=>b.at-a.at)[0]):{lat:nodes.reduce((a,x)=>a+x.pt.lat,0)/N,lng:nodes.reduce((a,x)=>a+x.pt.lng,0)/N});
+  say('بحسب وقت السواقة الحقيقي…');const M=await matrix([start,...nodes.map(x=>x.pt)],(a,b)=>say(`بحسب وقت السواقة ${a}/${b}…`));
+  say(`برتّب ${idx.length} طرد بأذكى ترتيب…`);await sleep(40);
+  const zone=[null,...nodes.map(x=>x.z)];
+  const on=planRoute(zoneMatrix(M.t,zone,5),N>60?2200:1500);// غرامة 5 دقايق على الخروج من حي = يخلّص الحي كله الأول
+  const o=on.flatMap(k=>nodes[k-1].ids);
+  const svc=k=>STOP+(nodes[k-1].ids.length-1),svcAll=nodes.reduce((a,_,k)=>a+svc(k+1),0);
+  const legs=(ord,X)=>{let s2=0,pv=0;for(const k of ord){s2+=X[pv][k];pv=k}return s2};
+  // خطة الأحياء: كل حي بالترتيب، فيه كام طرد وكام دقيقة
+  const plan=[];let pv=0;for(const k of on){const x=nodes[k-1],m=M.t[pv][k]+svc(k);pv=k;const lab=x.d||'عناوين من غير حي',last=plan[plan.length-1];
+    if(last&&last.z===(x.z||'~'+lab))Object.assign(last,{n:last.n+x.ids.length,m:last.m+m});else plan.push({z:x.z||'~'+lab,d:lab,c:x.c,n:x.ids.length,m})}
+  R.plan=plan.map(({z,...r})=>r);R.ret=zoneReturns(on,zone);R.stops=N;
   if(resume){R.order=[...R.parcels.map((p,i)=>i).filter(i=>R.parcels[i].st!='p').sort((a,b)=>(R.parcels[a].at||0)-(R.parcels[b].at||0)),...o];
-    let mx=Math.max(0,...R.parcels.map(p=>+p.seq||0));o.forEach(i=>{if(!R.parcels[i].seq)R.parcels[i].seq=++mx});if(!pendingOnly){R.km0=leg(idx,M.d);R.min0=leg(idx,M.t)+stops*STOP}}
-  else{R.order=o;R.km0=leg(idx,M.d);R.min0=leg(idx,M.t)+stops*STOP;o.forEach((pi,k)=>R.parcels[pi].seq=k+1)}
-  R.km=leg(o,M.d);R.min=leg(o,M.t)+stops*STOP;R.road=M.road;R.optAt=Date.now();
+    let mx=Math.max(0,...R.parcels.map(p=>+p.seq||0));o.forEach(i=>{if(!R.parcels[i].seq)R.parcels[i].seq=++mx})}
+  else{R.order=o;o.forEach((pi,k)=>R.parcels[pi].seq=k+1)}
+  const scan=nodes.map((_,k)=>k+1);if(!pendingOnly){R.km0=legs(scan,M.d);R.min0=legs(scan,M.t)+svcAll}
+  R.km=legs(on,M.d);R.min=legs(on,M.t)+svcAll;R.road=M.road;R.optAt=Date.now();
 }
+// خريطة المسار: نقط مرقّمة بلون الحي وخط الطريق الحقيقي
+const GEOL={};
+async function roadLine(ll){const key=ll.map(p=>p[0].toFixed(4)+','+p[1].toFixed(4)).join('|');if(GEOL[key])return GEOL[key];const out=[];
+  for(let i=0;i<ll.length-1;i+=24){const seg=ll.slice(i,i+25);const r=await fetch(`https://router.project-osrm.org/route/v1/driving/${seg.map(p=>p[1].toFixed(5)+','+p[0].toFixed(5)).join(';')}?overview=full&geometries=geojson`,{signal:AbortSignal.timeout(10000)});
+    const j=await r.json();if(j.code!='Ok')throw 0;out.push(...j.routes[0].geometry.coordinates.map(c=>[c[1],c[0]]))}return GEOL[key]=out}
+function routeMap(el,stops,start,tries=0){
+  if(!el||!el.isConnected)return;if(!window.L){if(tries<25)setTimeout(()=>routeMap(el,stops,start,tries+1),400);else el.innerHTML='<p class="mut sm" style="padding:16px">الخريطة مش متاحة دلوقتي</p>';return}
+  el.innerHTML='';const m=L.map(el,{zoomControl:true,attributionControl:false,zoomSnap:.25});const sm=stops.length>40;L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19}).addTo(m);
+  const ll=stops.map(x=>[x.lat,x.lng]);const path=start?[[start.lat,start.lng],...ll.filter((_,k)=>stops[k].st=='p')]:ll;
+  const line=L.polyline(path,{color:'#1f4fff',weight:4,opacity:.7,dashArray:'6 8'}).addTo(m);
+  if(path.length>1)roadLine(path).then(r=>{if(el.isConnected){line.setLatLngs(r);line.setStyle({dashArray:null})}}).catch(()=>{});
+  const seen=new Set();stops.slice().reverse().forEach(x=>{const k=x.lat.toFixed(5)+','+x.lng.toFixed(5);const dup=seen.has(k);seen.add(k);
+    const ic=L.divIcon({className:'',html:`<div class="mk s${x.cur?' cur':''}" style="${sm&&!x.cur?'width:22px;height:22px;font-size:10px;':''}background:${x.st=='ok'?'#0a8a63':x.st=='f'?'#d9342b':x.col};${x.st!='p'?'opacity:.5;':''}${dup?'transform:translate(9px,-9px);':''}">${x.seq}</div>`,iconSize:sm&&!x.cur?[22,22]:[28,28],iconAnchor:sm&&!x.cur?[11,11]:[14,14]});
+    L.marker([x.lat,x.lng],{icon:ic,zIndexOffset:x.cur?1000:0}).addTo(m).bindPopup(`<b>${x.seq}. ${esc(x.name||'')}</b><br>${esc(x.dist||'')}`)});
+  if(start)L.marker([start.lat,start.lng],{icon:L.divIcon({className:'',html:'<div class="mk s" style="background:#d4ff3a;color:#0d1120">أنت</div>',iconSize:[28,28],iconAnchor:[14,14]})}).addTo(m);
+  const b=start?[[start.lat,start.lng],...ll]:ll;const fit=()=>{if(b.length)m.fitBounds(b,{padding:[24,24],maxZoom:15})};fit();setTimeout(()=>{m.invalidateSize();fit()},380);return m}
+const stopsOf=ids=>ids.map(i=>R.parcels[i]).filter(Boolean).map(p=>({...geo(p),seq:p.seq,name:p.name,dist:p.dist,st:p.st,col:dcol(p.dist)}));
+
 // يكمّل بيانات العميل من ذاكرة برق (لو اتسلّم له قبل كده)
 async function enrich(ps){const phones=[...new Set(ps.filter(p=>/^05\d{8}$/.test(p.phone||'')).map(p=>p.phone))];if(!phones.length)return;
   try{const mem=await api('driver_lookup',{p_token:S.token,p_phones:phones});for(const p of ps){const m=mem[p.phone];if(!m)continue;p.known=1;
@@ -668,7 +750,7 @@ async function readOne(id,f){
   d=d||{};for(const c of codes){const L=parseLoc(c);if(L&&!d.lat)Object.assign(d,{lat:L.lat,lng:L.lng,exact:1});else if(!L&&!d.track&&c.length>=6&&c.length<=40)d.track=c}
   Object.assign(p,d);delete p.rd;p.src=src;if(src!='ai'&&sh&&!S.noAI)p.aiq=1;if(!d.phone&&!d.name)p.unread=1;
   if(p.track&&R.parcels.some(x=>x!==p&&x.track==p.track)){R.parcels.splice(R.parcels.indexOf(p),1);toast('الطرد ده متصوّر قبل كده، شلت المكرر');persist();drawScan();return}
-  validate(p);await enrich([p]);persist();drawScan();checkDup([p]);
+  validate(p);await enrich([p]);persist();drawScan();checkDup([p]);geoBg();
 }
 async function checkDup(ps){const t=ps.map(p=>p.track).filter(Boolean);if(!t.length)return;try{const r=await api('driver_check',{p_token:S.token,p_tracks:t});let ch=0;for(const p of ps)if(r[p.track]){p.dup=r[p.track];ch=1}if(ch){persist();drawScan();toast('فيه طرد متسجل عند مندوب تاني!')}}catch(e){}}
 function dScan(){
@@ -740,7 +822,7 @@ function form(id){
     if(q.track&&R.parcels.some(x=>x.id!==q.id&&x.track==q.track)){$('#fe').textContent='الطرد ده متسجل قبل كده';return}
     if(isNew)R.parcels.push(q);else Object.assign(p,q);
     if(L)api('driver_remember',{p_token:S.token,p:{phone:ph,name:q.name,city:q.city,dist:q.dist,street:q.street,bno:q.bno,short:q.short,lat:L.lat,lng:L.lng,src:'link'}}).catch(()=>{});
-    document.activeElement.blur();box.innerHTML='';persist();drawScan();toast(isNew?'اتسجّل الطرد رقم '+R.parcels.length:'اتحفظ');navigator.vibrate?.(30);if(isNew)checkDup([q])};
+    document.activeElement.blur();box.innerHTML='';persist();drawScan();geoBg();toast(isNew?'اتسجّل الطرد رقم '+R.parcels.length:'اتحفظ');navigator.vibrate?.(30);if(isNew)checkDup([q])};
 }
 
 function gmRoute(ids){const ps=ids.map(i=>R.parcels[i]).filter(p=>p&&p.st=='p').slice(0,10);if(!ps.length)return '';const pt=p=>{const g=geo(p);return g.lat.toFixed(6)+','+g.lng.toFixed(6)};
@@ -750,14 +832,18 @@ function dLoad(){
   $('#app').innerHTML=`<div class="wrap stack">
     <h2 style="font-size:27px">مسارك جاهز. رص الطرود بالأرقام</h2>
     <div class="saving"><div><span class="sm">المسافة</span><b class="n">${R.km.toFixed(0)} كم</b><span class="sm">بدل ${(R.km0||R.km).toFixed(0)} كم</span></div><div><span class="sm">الوقت المتوقع</span><b class="n">${fmtMin(mins)}</b><span class="sm">وفّرت ${fmtMin(Math.max(0,mins0-mins))}</span></div></div>
-    <p class="sm mut" style="margin:0">${R.road?'محسوب على الطرق الحقيقية ووقت السواقة':'محسوب بالمسافة التقريبية (خرائط الطرق ما ردّتش)'}${apx?` · ${apx} طرد مكانه تقريبي (المدينة بس). لو معاك لوكيشن العميل ضيفه من «تعديل».`:''}</p>
+    <p class="sm mut" style="margin:0">${R.road?'محسوب على الطرق الحقيقية ووقت السواقة':'محسوب بالمسافة التقريبية (خرائط الطرق ما ردّتش)'} · ${R.stops||n} وقفة لـ ${n} طرد${apx?` · ${apx} طرد مكانه تقريبي (المدينة بس). لو معاك لوكيشن العميل ضيفه من «تعديل».`:''}</p>
+    ${R.plan?.length?`<div class="card stack"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><b>خطة اليوم: حي ورا حي</b>${R.ret?`<span class="pill p-wait">${R.ret} رجوع لحي (أقصر كده)</span>`:'<span class="pill p-ok">كل حي مرة واحدة</span>'}</div>
+      <ol class="zplan">${R.plan.map((z,k)=>`<li><b class="k" style="background:${dcol(z.d)}">${k+1}</b><div style="flex:1"><b>${esc(z.d)}</b>${z.c&&z.c!=defCity()?` <span class="sm mut">${esc(z.c)}</span>`:''}</div><span class="sm mut n">${z.n} طرد · ${fmtMin(z.m)}</span></li>`).join('')}</ol></div>`:''}
+    <div class="card" style="padding:10px"><div id="rmap" style="height:330px;border-radius:16px;overflow:hidden;background:var(--soft)"></div><p class="sm mut" style="margin:6px 4px 0">الأرقام على الخريطة هي أرقام الطرود بالترتيب. «أنت» = مكانك دلوقتي.</p></div>
     <div class="card stack"><div><b>اكتب الرقم الكبير على كل طرد</b><div class="sm mut">رقم ١ جنب الباب، وآخر رقم جوه. أول طرد تحتاجه هيكون دايمًا قدامك.</div></div>
       <div class="truck"><div class="cab">جوه، جنب الكابينة</div><div class="slots">${ord.slice().reverse().map(i=>{const p=R.parcels[i];return `<span style="background:${dcol(p.dist)}">${p.seq}</span>`}).join('')}</div><div class="door">باب السيارة</div></div>
       <div class="legend">${dists.map(d=>`<span><i class="dot" style="background:${dcol(d)}"></i>${esc(d)}</span>`).join('')}</div></div>
-    <ul class="plist">${ord.map(i=>{const p=R.parcels[i];return `<li><b style="width:2.2em;font-size:22px;color:${dcol(p.dist)}">${p.seq}</b><div style="flex:1"><b>${esc(p.name)}</b><div class="sm mut">${esc([p.dist,p.city].filter(Boolean).join('، '))}${p.item?' · '+esc(p.item):''}</div></div>${p.lat&&p.lng?'<span class="chip">📍 موقع دقيق</span>':approx(p)?'<span class="chip" style="background:#d9342b22;color:var(--bad)">تقريبي</span>':''}</li>`}).join('')}</ul>
+    <ul class="plist">${ord.map((i,k)=>{const p=R.parcels[i],pp=k?R.parcels[ord[k-1]]:null,hd=!pp||pp.dist!==p.dist?`<div class="zh"><i class="dot" style="background:${dcol(p.dist)}"></i>${esc(p.dist||'عناوين من غير حي')}</div>`:'';return `${hd}<li><b style="width:2.2em;font-size:22px;color:${dcol(p.dist)}">${p.seq}</b><div style="flex:1"><b>${esc(p.name)}</b><div class="sm mut">${esc([p.dist,p.city].filter(Boolean).join('، '))}${p.item?' · '+esc(p.item):''}</div></div>${p.lat&&p.lng?'<span class="chip">📍 موقع دقيق</span>':approx(p)?'<span class="chip" style="background:#d9342b22;color:var(--bad)">تقريبي</span>':''}</li>`}).join('')}</ul>
     ${gmRoute(ord)?`<a class="ghost" href="${gmRoute(ord)}" target="_blank" rel="noopener" style="display:flex;align-items:center;justify-content:center;gap:8px;min-height:50px;border-radius:14px;text-decoration:none;color:var(--ink);font-weight:600">${I.nav} شوف أول ${Math.min(10,n)} عملاء على خرائط جوجل</a>`:''}
     <button class="ghost" id="bk" style="width:100%">${I.back} رجوع أضيف أو أعدّل طرود</button></div>`;
   const dk=document.createElement('div');dk.className='dock';dk.innerHTML=`<div class="in" style="grid-template-columns:1fr"><button class="btn" id="st">${I.nav} رصّيت، ابدأ التوصيل</button></div>`;document.body.appendChild(dk);
+  routeMap($('#rmap'),stopsOf(ord),GPS.fresh());
   $('#st').onclick=()=>{R.phase='run';R.runAt=Date.now();log('بدأ التوصيل');persist();render(true)};
   $('#bk').onclick=()=>{R.phase='scan';persist();render(true)};
 }
@@ -776,6 +862,7 @@ function dRun(){
   const nx=rest[1],nxMin=nx?Math.round((toCur||5)+STOP+km(geo(p),geo(nx))/32*60):0,nxMsg=nx?encodeURIComponent(`السلام عليكم ${nx.name.split(' ')[0]}، معك مندوب ${S.settings.company}. طلبك معايا وهوصل لك خلال حوالي ${nxMin} دقيقة إن شاء الله. ياريت تكون جاهز للاستلام${nx.cod?` ومعاك ${nx.cod} ريال`:''}.${nx.lat?'':' ولو تقدر ترسل لي اللوكيشن.'}`):'';
   $('#app').innerHTML=`<div class="wrap stack">
     ${R.closed?`<div class="banner warn">${I.lock}<span>${ERR.CLOSED}</span></div>`:''}
+    ${(()=>{const zs=[];for(const x of rest){const d=x.dist||'—';if(!zs.length||zs[zs.length-1].d!==d)zs.push({d,n:1});else zs[zs.length-1].n++}return zs.length?`<div class="banner info" style="padding:8px 12px">${I.pin}<span>إنت في <b>${esc(zs[0].d)}</b> (باقي ${zs[0].n})${zs[1]?` ← بعده <b>${esc(zs[1].d)}</b>`:' · آخر حي'}</span></div>`:''})()}
     <div class="prog"><b class="n">${dn}/${n}</b><div class="bar"><i style="width:${dn/n*100}%"></i></div><span class="mut n">باقي ${fmtMin(eta)}</span></div>
     <article class="next">
       <div class="hd" style="background:${c}"><div class="num">${p.seq}</div><div><div class="sm" style="opacity:.85">${esc(p.dist)}</div><h2>${esc(p.name)}</h2></div>${canSpeak()?`<button class="spk" id="spk" aria-label="اسمع">${I.spk}</button>`:''}</div>
@@ -787,13 +874,15 @@ function dRun(){
         ${p.cod?`<div class="cod"><span>حصّل</span><b class="n">${p.cod} ر.س</b></div>`:`<div class="chip" style="justify-self:start">${I.ok} مدفوع، مفيش تحصيل</div>`}
         <div class="acts"><a href="${mapUrl}" target="_blank" rel="noopener">${I.nav}خريطة</a><a href="tel:${esc(p.phone)}">${I.phone}اتصال</a><a href="https://wa.me/${esc(wa)}?text=${msg}" target="_blank" rel="noopener">${I.chat}واتساب</a></div>
         <div class="grid2"><button class="${hasLoc?'ghost':'btn'}" id="lc" style="min-height:48px">${I.pin} ${hasLoc?'تغيير اللوكيشن':'ضيف لوكيشن العميل'}</button><button class="ghost" id="nt" style="min-height:48px">${I.edit} ملاحظة للعنوان</button></div>
-        <div class="row" style="justify-content:space-between;align-items:center"><span class="sm mut" dir="ltr">${esc(p.phone)}</span>${rest.length>2?`<button class="ghost" id="ro" style="min-height:40px">${I.map} رتّب الباقي من مكاني</button>`:''}</div>
+        <div class="row" style="justify-content:space-between;align-items:center"><button class="ghost" id="rm" style="min-height:40px">${I.map} خريطة المسار</button>${rest.length>2?`<button class="ghost" id="ro" style="min-height:40px">${I.nav} رتّب الباقي من مكاني</button>`:''}</div>
       </div></article>
     ${rest[1]?`<div class="card" style="display:flex;gap:12px;align-items:center;padding:12px 14px"><b style="font-size:26px;color:${dcol(rest[1].dist)}">${rest[1].seq}</b><div><div class="sm mut">اللي بعده</div><b>${esc(rest[1].dist)}</b></div><span class="mut sm" style="margin-inline-start:auto">${I.lock} يظهر بعد الكود</span><a class="ghost" href="https://wa.me/966${esc(String(nx.phone).slice(1))}?text=${nxMsg}" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;gap:4px;min-height:40px;padding:0 10px;border-radius:12px;text-decoration:none;color:var(--ink);font-size:13px;font-weight:600;border:1px solid var(--line)">${I.chat} بلّغه إني جاي</a></div>`:''}
   </div>`;
   const dk=document.createElement('div');dk.className='dock';dk.innerHTML=`<div class="in"><button class="green" id="okb">${I.ok} تم التسليم</button><button class="red" id="nob">${I.x} ما اتسلّم</button></div>`;document.body.appendChild(dk);
   $('#okb').onclick=()=>otpSheet(p);$('#nob').onclick=()=>failSheet(p);
   $('#lc').onclick=()=>locSheet(p);
+  $('#rm').onclick=()=>{sheet.open(`<div style="display:flex;justify-content:space-between;align-items:center"><h3 style="font-size:22px">باقي ${rest.length} طرد</h3><button class="ghost" data-close aria-label="إغلاق">${I.x}</button></div><div id="rmap2" style="height:62vh;border-radius:16px;overflow:hidden;background:var(--soft)"></div><p class="sm mut" style="margin:0">الدايرة الكبيرة = العميل الحالي (${p.seq}). الأخضر اتسلّم والأحمر ما اتسلّمش.</p>`);
+    routeMap($('#rmap2'),stopsOf(R.order).map(x=>({...x,cur:x.seq===p.seq})),GPS.fresh())};
   $('#ro')&&($('#ro').onclick=async()=>{const b=$('#ro');b.disabled=true;const old=R.min;await optimize(t=>b.innerHTML=`<span class="spin" style="width:18px;height:18px;border-width:2px"></span> ${t}`,true);log(`رتّب الباقي من مكانه (${fmtMin(R.min)})`);persist();toast('اترتّب الباقي. أرقام الطرود زي ما هي');render(true)});
   $('#spk')&&($('#spk').onclick=()=>speak(`الطرد رقم ${p.seq}. ${p.name}. حي ${p.dist}. ${p.cod?'حصّل '+p.cod+' ريال.':'مدفوع.'} ${p.memo?'ملاحظة: '+p.memo:''}`));
   $('#nt').onclick=()=>sheet.open(`<h3>ملاحظة عن عنوان ${esc(p.name.split(' ')[0])}</h3><p class="mut" style="margin:0">هتظهر لأي مندوب يروح للعميل ده بعد كده</p><input id="ntv" value="${esc(p.memo||'')}" placeholder="مثلًا: البوابة الخلفية، الدور التالت"><button class="btn big" id="nts">حفظ</button><button class="ghost" data-close>إلغاء</button>`,pn=>pn.querySelector('#nts').onclick=()=>{p.memo=pn.querySelector('#ntv').value.trim();p.note=p.memo;persist();api('driver_remember',{p_token:S.token,p:{phone:p.phone,note:p.memo}}).catch(()=>{});sheet.close();render(true)});
@@ -901,7 +990,7 @@ const runsOf=(from,to)=>(S.O?.runs||[]).filter(r=>r.day>=from&&(!to||r.day<=to))
 const todayRuns=()=>runsOf(S.today,S.today);
 const locOf=id=>(S.O?.locations||[]).find(l=>l.driver_id==id);
 function status(r){if(!r)return['لسه ما بدأ','#5b6170'];if(r.phase=='done')return[r.closed?'اتقفل':'خلّص','#0a8a63'];if(r.phase=='run'&&Date.now()-T(r.last_at)>20*60000)return['واقف','#d9342b'];return[{scan:'بيسجّل الطرود',load:'بيرص الطرود',run:'في الطريق'}[r.phase]||'—','#1f4fff']}
-async function loadO(){const from=addDays(S.today,-90);S.O=await api('admin_overview',{p_token:S.token,p_from:from});S.today=S.O.today;S.settings=S.O.settings;LS.set('barq-settings',S.settings);buildAreas();S.user={...S.user,...S.O.me};LS.set('barq-user',S.user)}
+async function loadO(){const from=addDays(S.today,-90);S.O=await api('admin_overview',{p_token:S.token,p_from:from});S.today=S.O.today;S.settings=S.O.settings;LS.set('barq-settings',S.settings);buildAreas();setPlaces(S.O.places);S.user={...S.user,...S.O.me};LS.set('barq-user',S.user)}
 let adminBooted=false,mapObj=null,markers={};
 async function admin(){
   if(!adminBooted){adminBooted=true;$('#app').innerHTML=`<div class="load"><div class="spin"></div></div>`;try{await loadO()}catch(e){adminBooted=false;if(e.message!='AUTH')$('#app').innerHTML=`<div class="wrap"><div class="card stack"><b>${errMsg(e)}</b><button class="btn" onclick="location.reload()">حاول تاني</button></div></div>`;return}
@@ -972,8 +1061,10 @@ async function runDetail(id){
   const d=r.data||{},ps=(d.order?.length?d.order.map(i=>d.parcels[i]):d.parcels||[]).filter(Boolean);
   sheet.open(`<div style="display:flex;justify-content:space-between;align-items:center"><h3 style="font-size:22px">${esc(uname(r.driver_id))} · ${esc(r.day)}</h3><button class="ghost" data-close aria-label="إغلاق">${I.x}</button></div>
     <div class="kpis" style="margin:0"><div><b>${r.ok}/${r.total}</b><span class="sm mut">اتسلّم</span></div><div><b>${money(r.cod_cash)}</b><span class="sm mut">كاش</span></div><div><b>${money(r.cod_card)}</b><span class="sm mut">شبكة</span></div><div><b>${(+r.km).toFixed(0)} كم</b><span class="sm mut">المسار</span></div></div>
+    <div id="dmap" style="height:300px;border-radius:16px;overflow:hidden;background:var(--soft)"></div>
     <table><thead><tr><th>#</th><th>العميل</th><th>الحالة</th><th class="r">تحصيل</th></tr></thead><tbody>
     ${ps.map(p=>`<tr><td class="n">${p.seq||''}</td><td><b>${esc(p.name)}</b><div class="sm mut">${esc([p.dist,p.city].filter(Boolean).join('، '))} · <span dir="ltr">${esc(p.phone)}</span>${p.lat&&p.lng?` · <a href="https://www.google.com/maps?q=${+p.lat},${+p.lng}" target="_blank" rel="noopener">📍</a>`:''}</div></td><td>${p.st=='ok'?`<span class="pill p-ok">سُلّم ${p.at?clock(p.at):''}</span><div class="sm mut n">OTP ${esc(p.otp||'')}</div>`:p.st=='f'?`<span class="pill p-bad">${esc(p.why||'لم يُسلّم')}</span>`:'<span class="pill p-wait">في الانتظار</span>'}</td><td class="r n">${p.cod?p.cod+(p.pay=='card'?' شبكة':''):'—'}</td></tr>`).join('')||'<tr><td colspan="4" class="mut">مفيش طرود</td></tr>'}</tbody></table>`);
+  const lc=locOf(r.driver_id);routeMap($('#dmap'),ps.map(p=>({...geo(p),seq:p.seq,name:p.name,dist:p.dist,st:p.st||'p',col:dcol(p.dist)})),lc&&r.day==S.today?{lat:lc.lat,lng:lc.lng}:null);
 }
 function msgSheet(id){
   sheet.open(`<h3 style="font-size:22px">${id?'رسالة لـ '+esc(uname(id)):'رسالة لكل المناديب'}</h3><p class="mut" style="margin:0">هتوصلهم إشعار على الجوال</p><textarea id="mb" placeholder="اكتب رسالتك"></textarea><button class="btn big" id="ms">${I.msg} إرسال</button><button class="ghost" data-close>إلغاء</button>`,pn=>pn.querySelector('#ms').onclick=async()=>{
