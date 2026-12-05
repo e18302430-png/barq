@@ -577,29 +577,60 @@ async function dHome(){
     <ol class="steps card"><li><i>${I.cam}</i><div><b>صوّر الملصقات</b><div class="sm mut">برق يقرأ الاسم والجوال والعنوان</div></div></li><li><i>${I.box}</i><div><b>رص بالأرقام</b><div class="sm mut">برق يقولك كل طرد يتحط فين</div></div></li><li><i>${I.ok}</i><div><b>سلّم واكتب الكود</b><div class="sm mut">اللي بعده يظهر بعد الكود</div></div></li></ol>
     <button class="btn big" id="go">${I.cam} ابدأ يوم جديد</button><div id="fix"></div></div>`;
   $('#go').onclick=async()=>{if((await perm.loc())!='granted'){const ok=await perm.askLoc();if(!ok){$('#fix').innerHTML=locHelp();return}GPS.start()}
-    R={phase:'scan',parcels:[],order:[],pos:0,log:[],km:0,km0:0,startedAt:Date.now()};log('بدأ يوم جديد');persist();render(true)};
+    IDB.clear();IMG.clear();R={phase:'scan',parcels:[],order:[],pos:0,log:[],km:0,km0:0,startedAt:Date.now()};log('بدأ يوم جديد');persist();render(true)};
 }
 
 /* ----- تسجيل الطرود وقراءة الملصق: تصوير متواصل والقراءة في الخلفية ----- */
-let ocrWorker=null;
-async function ocr(file,onp){
-  if(!window.Tesseract)await new Promise((res,rej)=>{const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';s.onload=res;s.onerror=rej;document.head.appendChild(s)});
-  if(!ocrWorker)ocrWorker=await Tesseract.createWorker(['ara','eng'],1,{logger:m=>onp&&m.progress&&onp(m.status,m.progress)});
-  const{data}=await ocrWorker.recognize(file);return data.text||'';
-}
+/* القراءة الذكية بخطة احتياطية من 4 مستويات:
+   1) السيرفر بيجرّب أكتر من موديل Gemini لو واحد وقف
+   2) الجوال بيعيد المحاولة، ولو الذكاء وقف بيتحوّل فورًا للقراءة على الجوال (من غير نت كمان)
+   3) صورة كل ملصق بتتحفظ، وأول ما الذكاء يرجع برق بيعيد قرايتها لوحده ويكمّل الناقص
+   4) الإدخال اليدوي بيعرض صورة الملصق، والجوال بيكمّل بيانات العميل المعروف لوحده */
+let ocrP=null;
+function warmOCR(){if(!ocrP){ocrP=(async()=>{if(!window.Tesseract)await new Promise((res,rej)=>{const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';s.onload=res;s.onerror=rej;document.head.appendChild(s)});return Tesseract.createWorker(['ara','eng'],1)})();ocrP.catch(()=>{ocrP=null})}return ocrP}
+async function ocr(file){const w=await warmOCR();const{data}=await w.recognize(file);return data.text||''}
+// بننزّل أداة القراءة على الجوال مرة واحدة عشان تشتغل حتى من غير نت
+function preloadOCR(){if(LS.get('barq-ocr')||preloadOCR.t||navigator.connection?.saveData)return;preloadOCR.t=setTimeout(async()=>{try{const w=await warmOCR();LS.set('barq-ocr',1);if(!AI.down()){await w.terminate();ocrP=null}}catch(e){}},15000)}
+const IDB={db:null,open(){return this.db||(this.db=new Promise((res,rej)=>{const r=indexedDB.open('barq',1);r.onupgradeneeded=()=>r.result.createObjectStore('img');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)}))},
+  async tx(mode,fn){const db=await this.open();return new Promise((res,rej)=>{const t=db.transaction('img',mode);const q=fn(t.objectStore('img'));t.oncomplete=()=>res(q?.result);t.onerror=()=>rej(t.error)})},
+  put(k,v){return this.tx('readwrite',st=>st.put(v,k)).catch(()=>{})},get(k){return this.tx('readonly',st=>st.get(k)).catch(()=>null)},clear(){return this.tx('readwrite',st=>st.clear()).catch(()=>{})}};
+const IMG=new Map();const getImg=async id=>IMG.get(id)||(await IDB.get(id))||null;
+const blobB64=b=>new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(String(r.result).split(',')[1]);r.onerror=rej;r.readAsDataURL(b)});
 // صورة أصغر = رفع أسرع وقراءة أسرع (1280 بكسل كفاية لقراءة الملصق)
-async function shrinkB64(f){const img=await createImageBitmap(f);const sc=Math.min(1,1280/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.round(img.width*sc);c.height=Math.round(img.height*sc);c.getContext('2d').drawImage(img,0,0,c.width,c.height);img.close?.();return c.toDataURL('image/jpeg',.72).split(',')[1]}
+async function shrink(f){const img=await createImageBitmap(f);const sc=Math.min(1,1280/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.round(img.width*sc);c.height=Math.round(img.height*sc);c.getContext('2d').drawImage(img,0,0,c.width,c.height);img.close?.();
+  const blob=await new Promise(r=>c.toBlob(r,'image/jpeg',.72));return{blob,b64:await blobB64(blob)}}
 const aiHeaders=()=>{const{k}=cfg();const h={'apikey':k,'Content-Type':'application/json'};if(k.startsWith('eyJ'))h.Authorization='Bearer '+k;return h};
 function warmAI(){if(S.noAI||Date.now()-(warmAI.t||0)<240000)return;warmAI.t=Date.now();fetch(cfg().u+'/functions/v1/read-label',{method:'OPTIONS'}).catch(()=>{})}
-async function readAI(file){
+async function readAI(b64){
   if(S.noAI)throw new Error('NOAI');
-  const{u}=cfg();const image=await shrinkB64(file);const city=defCity();
-  let r;try{r=await fetch(u+'/functions/v1/read-label',{method:'POST',headers:aiHeaders(),signal:AbortSignal.timeout(22000),body:JSON.stringify({token:S.token,image,mime:'image/jpeg',city,cities:AREAS.map(a=>a.c),districts:(CITY[city]||AREAS[0]).d})})}catch(e){throw new Error('NET')}
+  const{u}=cfg();const city=defCity();
+  let r;try{r=await fetch(u+'/functions/v1/read-label',{method:'POST',headers:aiHeaders(),signal:AbortSignal.timeout(30000),body:JSON.stringify({token:S.token,image:b64,mime:'image/jpeg',city,cities:AREAS.map(a=>a.c),districts:(CITY[city]||AREAS[0]).d})})}catch(e){throw new Error('NET')}
   const j=await r.json().catch(()=>({}));
-  if(r.status==404||j.error=='NO_KEY'){S.noAI=true;throw new Error('NOAI')}
-  if(!r.ok||j.error)throw new Error(j.error||'AI');
+  if(r.status==404||j.error=='NO_KEY'){S.noAI=true;const e=new Error('NOAI');e.detail=r.status==404?'NOFN':'NO_KEY';throw e}
+  if(!r.ok||j.error){const e=new Error(j.error||'AI');e.detail=j.detail||r.status;throw e}
   return labelData(j);
 }
+// حارس الذكاء الاصطناعي: لو فشل مرتين ورا بعض بنوقفه مؤقتًا ونجرّبه تاني بعد شوية (وكل مرة المدة بتزيد)
+const AI={fails:0,until:0,off:false,pt:0,busy:0,
+  down(){return !navigator.onLine||Date.now()<this.until},
+  probe(){if(!navigator.onLine||this.busy||Date.now()-this.pt<15000)return false;this.pt=Date.now();return true},// وهو واقف: تجربة واحدة كل 15 ثانية بصورة حقيقية
+  ok(){const was=this.off;this.fails=0;this.until=0;this.off=false;if(was){toast('القراءة الذكية رجعت');if(R)log('القراءة الذكية رجعت');reReadSoon()}drawAI()},
+  fail(){this.fails++;if(this.fails>=2){this.until=Date.now()+60000*Math.min(5,this.fails-1);if(!this.off){this.off=true;if(R)log('القراءة الذكية واقفة، برق شغال بالقراءة على الجوال');toast('القراءة الذكية واقفة، كمّل عادي وبرق بيقرا على الجوال');warmOCR()}}drawAI()}};
+async function tryAI(b64){for(let k=0;k<2;k++){if(S.noAI)return null;let pr=false;if(AI.down()){if(!AI.probe())return null;pr=true;AI.busy=1}
+  try{const d=await readAI(b64);AI.ok();return d}catch(e){const m=e.message;if(m=='AUTH'||m=='NOAI')return null;
+    if(m=='QUOTA'){toast('وصلت الحد اليومي للقراءة الذكية، كمّل بالقراءة على الجوال');AI.until=Date.now()+30*60000;AI.pt=Date.now()+30*60000;AI.off=true;drawAI();return null}
+    AI.fail();if(pr)return null;await sleep(1200)}finally{if(pr)AI.busy=0}}return null}
+let rrT=null;function reReadSoon(){clearTimeout(rrT);rrT=setTimeout(reRead,1500)}
+// إعادة قراية الطرود اللي اتقرت على الجوال، أول ما الذكاء يرجع
+async function reRead(){if(reRead.busy||!R||!navigator.onLine||S.noAI)return;const ps=R.parcels.filter(p=>p.aiq&&!p.rd);if(!ps.length)return drawAI();reRead.busy=1;drawAI();
+  try{for(const p of ps){const b=await getImg(p.id);if(!b){delete p.aiq;continue}const d=await tryAI(await blobB64(b));if(!d)break;const hadLoc=!!(p.lat&&p.lng);
+    for(const[k,v]of Object.entries(d)){if(v===''||v==null||v===0&&k!='cod')continue;if(['lat','lng','exact'].includes(k)&&hadLoc)continue;if(p.edited&&p[k]&&p[k]!==0)continue;p[k]=v}
+    delete p.aiq;delete p.unread;p.src='ai';validate(p);await enrich([p]);persist();drawScan();if(R.phase=='run'&&curParcel()===p&&!sheet.on())render()}}
+  finally{reRead.busy=0;drawAI()}}
+setInterval(()=>{if(R?.parcels?.some(p=>p.aiq))reRead()},16000);
+window.addEventListener('online',()=>{drawAI();reReadSoon()});window.addEventListener('offline',()=>drawAI());
+function drawAI(){const e=$('#aib');if(!e)return;const q=R?.parcels?.filter(p=>p.aiq).length||0,dn=AI.down()||S.noAI;
+  e.innerHTML=dn?`<div class="banner warn">${I.warn}<span><b>${!navigator.onLine?'مفيش نت':S.noAI?'القراءة الذكية مش متفعّلة':'القراءة الذكية واقفة مؤقتًا'}.</b> كمّل تصوير عادي، برق بيقرا على الجوال${S.noAI?'':' وهيعيد قراية الطرود لوحده أول ما ترجع'}.${q?` (${q} مستنيين)`:''}</span></div>`:q?`<div class="banner info">${I.cam}<span>برق بيعيد قراية ${q} طرد بالذكاء الاصطناعي ويكمّل الناقص…</span></div>`:''}
 function labelData(j){const ph=normPhone(j.phone);let city=matchCity(j.city)||defCity();const m=matchDist(city,j.dist||'');
   const d={name:(j.name||'').trim(),phone:/^05\d{8}$/.test(ph)?ph:'',city:m.city||city,dist:m.dist,street:j.street||'',bno:String(j.bno||'').replace(/\D/g,'').slice(0,6),short:(j.short||'').toUpperCase().replace(/\s/g,''),cod:+j.cod||0,item:j.item||'',track:String(j.track||'').trim()};
   const L=parseLoc(j.map);if(L)Object.assign(d,{lat:L.lat,lng:L.lng,exact:1});return d}
@@ -629,23 +660,24 @@ function enqueue(files){if(R.closed)return toast(ERR.CLOSED);warmAI();
   persist();drawScan();pump();navigator.vibrate?.(20)}
 function pump(){while(SQ.run<3&&SQ.q.length){const[id,f]=SQ.q.shift();SQ.run++;readOne(id,f).catch(()=>{}).finally(()=>{SQ.run--;pump()})}}
 async function readOne(id,f){
-  const bcP=barcode(f);let d=null;
-  try{d=await readAI(f)}catch(e){if(e.message=='AUTH')return;if(e.message=='QUOTA')toast('وصلت الحد اليومي للقراءة الذكية');
-    else if(e.message!='NOAI'){try{d=await readAI(f)}catch(e2){}}}
-  if(!d&&S.noAI){try{d=parseLabel(await ocr(f))}catch(e){}}
+  const bcP=barcode(f);let d=null,src='',sh=null;
+  try{sh=await shrink(f);IMG.set(id,sh.blob);IDB.put(id,sh.blob)}catch(e){}
+  if(sh)d=await tryAI(sh.b64);if(d)src='ai';
+  if(!d){try{d=parseLabel(await ocr(sh?.blob||f));src='ocr'}catch(e){}}
   const codes=await bcP;const p=R.parcels.find(x=>x.id==id);if(!p)return;
   d=d||{};for(const c of codes){const L=parseLoc(c);if(L&&!d.lat)Object.assign(d,{lat:L.lat,lng:L.lng,exact:1});else if(!L&&!d.track&&c.length>=6&&c.length<=40)d.track=c}
-  Object.assign(p,d);delete p.rd;if(!d.phone&&!d.name)p.unread=1;
+  Object.assign(p,d);delete p.rd;p.src=src;if(src!='ai'&&sh&&!S.noAI)p.aiq=1;if(!d.phone&&!d.name)p.unread=1;
   if(p.track&&R.parcels.some(x=>x!==p&&x.track==p.track)){R.parcels.splice(R.parcels.indexOf(p),1);toast('الطرد ده متصوّر قبل كده، شلت المكرر');persist();drawScan();return}
   validate(p);await enrich([p]);persist();drawScan();checkDup([p]);
 }
 async function checkDup(ps){const t=ps.map(p=>p.track).filter(Boolean);if(!t.length)return;try{const r=await api('driver_check',{p_token:S.token,p_tracks:t});let ch=0;for(const p of ps)if(r[p.track]){p.dup=r[p.track];ch=1}if(ch){persist();drawScan();toast('فيه طرد متسجل عند مندوب تاني!')}}catch(e){}}
 function dScan(){
-  helpBtn('scan');warmAI();
+  helpBtn('scan');warmAI();preloadOCR();
   for(const p of R.parcels)if(p.rd&&!SQ.q.some(q=>q[0]==p.id)&&!SQ.run){delete p.rd;validate(p)}
   $('#app').innerHTML=`<div class="wrap stack">
     ${R.closed?`<div class="banner warn">${I.lock}<span>${ERR.CLOSED}</span></div>`:''}
     <div class="count"><div><div class="mut sm">طرود اتسجلت</div><b id="sc-n">0</b></div><div style="text-align:end"><span class="chip" id="sc-city">${I.pin} ${esc(defCity())}</span><div class="sm mut" id="sc-st" style="margin-top:4px"></div></div></div>
+    <div id="aib"></div>
     <label class="scanbtn" id="sb"><span class="ln"></span>${I.cam}صوّر الملصق<span class="sm" style="font-weight:500;opacity:.85">صوّر ورا بعض من غير ما تستنى</span><input type="file" accept="image/*" capture="environment" id="cam"></label>
     <div class="grid2"><label class="ghost" style="display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:54px;border-radius:14px;font-weight:600;position:relative;cursor:pointer">${I.dl} صور من المعرض<input type="file" accept="image/*" multiple id="gal" style="position:absolute;inset:0;opacity:0"></label><button class="ghost" id="man">${I.edit} إدخال يدوي</button></div>
     <div id="cf"></div><ul class="plist" id="pl"></ul></div>`;
@@ -658,9 +690,9 @@ function dScan(){
 function citySheet(){sheet.open(`<h3 style="font-size:22px">إنت شغال في أنهي مدينة النهارده؟</h3><p class="mut" style="margin:0">برق هيستخدمها لو المدينة مش مكتوبة على الملصق</p><div class="chips">${AREAS.map(a=>`<button data-c="${esc(a.c)}" aria-pressed="${a.c==defCity()}">${esc(a.c)}</button>`).join('')}</div><button class="ghost" data-close>تمام</button>`,pn=>pn.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>{LS.set('barq-city',b.dataset.c);sheet.close();render(true)}))}
 function drawScan(){
   if(!$('#pl')||R.phase!='scan')return;const ps=R.parcels,n=ps.length,rd=ps.filter(p=>p.rd).length,nd2=ps.filter(p=>!p.rd&&p.need?.length).length,dup=ps.filter(p=>p.dup).length;
-  $('#sc-n').textContent=n;$('#sc-st').innerHTML=rd?`<span class="spin" style="width:14px;height:14px;border-width:2px;display:inline-block;vertical-align:middle"></span> بيقرا ${rd}`:nd2?`<span style="color:var(--bad)">${nd2} ناقص بيانات</span>`:n?'<span style="color:var(--ok)">كله تمام</span>':'';
+  drawAI();$('#sc-n').textContent=n;$('#sc-st').innerHTML=rd?`<span class="spin" style="width:14px;height:14px;border-width:2px;display:inline-block;vertical-align:middle"></span> بيقرا ${rd}`:nd2?`<span style="color:var(--bad)">${nd2} ناقص بيانات</span>`:n?'<span style="color:var(--ok)">كله تمام</span>':'';
   $('#pl').innerHTML=ps.map((p,k)=>({p,k})).reverse().slice(0,80).map(({p})=>{const bad=!p.rd&&p.need?.length;
-    return `<li class="${bad||p.dup?'miss':''}" data-id="${esc(p.id)}"><span class="dot" style="background:${p.rd?'var(--line)':bad?'var(--bad)':dcol(p.dist)}"></span><div style="flex:1">${p.rd?'<b class="mut">برق بيقرا الملصق…</b>':`<b>${esc(p.name||'من غير اسم')}</b>${p.known?' <span class="chip" style="font-size:11px">عميل معروف</span>':''}<div class="sm mut">${esc([p.dist,p.city].filter(Boolean).join('، ')||'—')} · <span dir="ltr">${esc(p.phone||'—')}</span>${p.cod?' · '+p.cod+' ر.س':''}${p.lat?' · 📍':''}</div>${bad?`<div class="sm" style="color:var(--bad)">${p.unread?'الصورة ما اتقرتش. ':''}ناقص: ${p.need.map(x=>NEED[x]).join('، ')}</div>`:''}${p.dup?`<div class="sm" style="color:var(--bad)">${I.warn} متسجل كمان عند ${esc(p.dup)}</div>`:''}`}</div>
+    return `<li class="${bad||p.dup?'miss':''}" data-id="${esc(p.id)}"><span class="dot" style="background:${p.rd?'var(--line)':bad?'var(--bad)':dcol(p.dist)}"></span><div style="flex:1">${p.rd?'<b class="mut">برق بيقرا الملصق…</b>':`<b>${esc(p.name||'من غير اسم')}</b>${p.known?' <span class="chip" style="font-size:11px">عميل معروف</span>':''}<div class="sm mut">${esc([p.dist,p.city].filter(Boolean).join('، ')||'—')} · <span dir="ltr">${esc(p.phone||'—')}</span>${p.cod?' · '+p.cod+' ر.س':''}${p.lat?' · 📍':''}</div>${bad?`<div class="sm" style="color:var(--bad)">${p.unread?'الصورة ما اتقرتش. ':''}ناقص: ${p.need.map(x=>NEED[x]).join('، ')}</div>`:''}${p.aiq?`<div class="sm" style="color:var(--pri)">اتقرا على الجوال، وهيتراجع بالذكاء الاصطناعي لوحده</div>`:''}${p.dup?`<div class="sm" style="color:var(--bad)">${I.warn} متسجل كمان عند ${esc(p.dup)}</div>`:''}`}</div>
       ${p.rd?'<span class="spin" style="width:22px;height:22px;border-width:3px"></span>':`<button class="ghost" data-ed="${esc(p.id)}" aria-label="تعديل" style="min-height:40px;padding:0 10px">${bad?'كمّل':I.edit}</button><button class="ghost" data-del="${esc(p.id)}" aria-label="حذف" style="min-height:40px;padding:0 10px">${I.x}</button>`}</li>`}).join('')||'<li class="mut" style="justify-content:center">صوّر أول ملصق</li>';
   $$('#pl [data-del]').forEach(b=>b.onclick=()=>{const i=R.parcels.findIndex(x=>x.id==b.dataset.del);if(i>=0)R.parcels.splice(i,1);persist();drawScan()});
   $$('#pl [data-ed]').forEach(b=>b.onclick=()=>form(b.dataset.ed));
@@ -675,7 +707,7 @@ function form(id){
   const box=$('#cf');const p=id?R.parcels.find(x=>x.id==id):{};if(!p)return;const isNew=!id;const v=k=>esc(p[k]??'');const miss=k=>p.need?.includes(k)?'miss':'';
   const city=p.city||defCity();
   box.innerHTML=`<form class="card confirm stack" id="pf">
-    <b style="font-size:19px">${isNew?'بيانات الطرد':p.need?.length?'كمّل البيانات الناقصة':'تعديل الطرد'}</b>
+    <b style="font-size:19px">${isNew?'بيانات الطرد':p.need?.length?'كمّل البيانات الناقصة':'تعديل الطرد'}</b><div id="pf-img"></div>
     <div class="grid2"><label class="f">اسم العميل<input name="name" value="${v('name')}" class="${miss('name')}" required></label>
     <label class="f">الجوال<input name="phone" value="${v('phone')}" inputmode="tel" dir="ltr" class="${miss('phone')}" required></label></div>
     <div class="grid2"><label class="f">المدينة<select name="city" class="${miss('city')}">${AREAS.map(a=>`<option ${a.c==city?'selected':''}>${esc(a.c)}</option>`).join('')}</select></label>
@@ -686,10 +718,17 @@ function form(id){
     <div class="grid2"><label class="f">العنوان المختصر<input name="short" value="${v('short')}" dir="ltr" placeholder="DAMA2929"></label><label class="f">مبلغ التحصيل<input name="cod" value="${p.cod??''}" inputmode="decimal" placeholder="0 = مدفوع"></label></div>
     <details><summary>تفاصيل أكتر</summary><div class="stack" style="margin-top:8px"><div class="grid2"><label class="f">المحتوى<input name="item" value="${v('item')}"></label><label class="f">رقم الشحنة<input name="track" value="${v('track')}" dir="ltr"></label></div></div></details>
     <div class="grid2"><button class="green" type="submit" id="pfs" style="min-height:60px;font-size:19px">${I.ok} حفظ</button><button class="ghost" type="button" id="cc">إلغاء</button></div><p class="err" id="fe"></p></form>`;
-  const F=$('#pf');const fillDl=()=>{$('#dl-dist').innerHTML=(CITY[F.city.value]?.d||[]).map(d=>`<option value="${esc(d)}">`).join('')};fillDl();F.city.onchange=fillDl;
+  const F=$('#pf'),el=k=>F.elements.namedItem(k);const fillDl=()=>{$('#dl-dist').innerHTML=(CITY[el('city').value]?.d||[]).map(d=>`<option value="${esc(d)}">`).join('')};fillDl();el('city').onchange=fillDl;
+  if(id)getImg(id).then(b=>{const w=$('#pf-img');if(!b||!w)return;const u=URL.createObjectURL(b);w.innerHTML=`<img src="${u}" alt="صورة الملصق" style="width:100%;max-height:230px;object-fit:contain;border-radius:14px;background:#0d1120;cursor:zoom-in"><div class="sm mut">اضغط على الصورة تكبّرها</div>`;
+    w.querySelector('img').onclick=()=>{const o=document.createElement('div');o.style.cssText='position:fixed;inset:0;z-index:70;background:#000;display:grid;place-items:center;overflow:auto';o.innerHTML=`<img src="${u}" style="max-width:none;width:180vw" alt="">`;o.onclick=()=>o.remove();document.body.appendChild(o);o.scrollLeft=o.scrollWidth/4}});
+  // عميل معروف؟ أول ما رقم الجوال يكمل، برق يكمّل باقي بياناته من ذاكرته
+  el('phone').addEventListener('input',async()=>{const ph=normPhone(el('phone').value);if(!/^05\d{8}$/.test(ph)||F.dataset.lk==ph)return;F.dataset.lk=ph;
+    try{const m=(await api('driver_lookup',{p_token:S.token,p_phones:[ph]}))[ph];if(!m)return;let n=0;const set=(k,v)=>{if(v&&!el(k).value){el(k).value=v;n++}};
+      if(m.city&&CITY[m.city]&&!el('dist').value){el('city').value=m.city;fillDl()}set('name',m.name);set('dist',m.dist);set('street',m.street);set('bno',m.bno);set('short',m.short);
+      if(m.lat&&!el('loc').value){el('loc').value=(+m.lat).toFixed(6)+','+(+m.lng).toFixed(6);n++}if(n)$('#fe').innerHTML=`<span style="color:var(--ok)">عميل معروف، كمّلت ${n} بيانات من ذاكرة برق</span>`}catch(e){}});
   box.scrollIntoView({behavior:'smooth',block:'start'});
   $('#cc').onclick=()=>box.innerHTML='';
-  $('#pst').onclick=async()=>{try{F.loc.value=(await navigator.clipboard.readText()).trim()}catch(e){toast('اضغط مطوّل في الخانة واختار لصق')}};
+  $('#pst').onclick=async()=>{try{el('loc').value=(await navigator.clipboard.readText()).trim()}catch(e){toast('اضغط مطوّل في الخانة واختار لصق')}};
   F.onsubmit=async e=>{e.preventDefault();const f=new FormData(F),ph=normPhone(f.get('phone'));$('#fe').textContent='';
     if(!/^05\d{8}$/.test(ph))return $('#fe').textContent='رقم الجوال لازم يكون 05 وبعده 8 أرقام';
     const lraw=f.get('loc').trim();let L=null;if(lraw){$('#pfs').disabled=true;L=await resolveLoc(lraw);$('#pfs').disabled=false;if(!L)return $('#fe').textContent='اللينك ده ما اتقراش. افتحه في الخرائط وانسخ اللينك تاني، أو امسحه وكمّل بالحي.'}
@@ -697,7 +736,7 @@ function form(id){
     if(!m.dist&&!L)return $('#fe').textContent='اكتب الحي أو الصق لوكيشن العميل';
     const q={...(isNew?{id:newId(),st:'p'}:p),name:f.get('name').trim(),phone:ph,city:f.get('city'),dist:m.dist,cod:+String(f.get('cod')).replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d))||0,street:f.get('street').trim(),bno:f.get('bno').trim(),short:f.get('short').trim().toUpperCase().replace(/\s/g,''),item:f.get('item').trim(),track:f.get('track').trim()};
     if(L){q.lat=L.lat;q.lng=L.lng;q.exact=1;q.lsrc='link'}else if(!lraw){delete q.lat;delete q.lng;delete q.exact}
-    delete q.unread;validate(q);LS.set('barq-city',q.city);
+    delete q.unread;q.edited=1;validate(q);LS.set('barq-city',q.city);
     if(q.track&&R.parcels.some(x=>x.id!==q.id&&x.track==q.track)){$('#fe').textContent='الطرد ده متسجل قبل كده';return}
     if(isNew)R.parcels.push(q);else Object.assign(p,q);
     if(L)api('driver_remember',{p_token:S.token,p:{phone:ph,name:q.name,city:q.city,dist:q.dist,street:q.street,bno:q.bno,short:q.short,lat:L.lat,lng:L.lng,src:'link'}}).catch(()=>{});
@@ -732,7 +771,9 @@ function dRun(){
   const eta=new Set(rest.map(bkey)).size*STOP+rk/32*60,c=dcol(p.dist),hasLoc=p.lat&&p.lng;
   const dest=hasLoc?`${p.lat},${p.lng}`:encodeURIComponent((p.short&&!p.street?[p.short]:[p.street,p.bno,p.dist&&'حي '+p.dist,p.city,'السعودية']).filter(Boolean).join(' '));
   const mapUrl=hasLoc?`https://www.google.com/maps/dir/?api=1&destination=${dest}&travelmode=driving`:`https://www.google.com/maps/search/?api=1&query=${dest}`;
-  const wa='966'+String(p.phone).slice(1),msg=encodeURIComponent(`السلام عليكم ${p.name.split(' ')[0]}، معك مندوب ${S.settings.company}. أنا في الطريق لك بطلبك. لو تقدر ترسل لي موقعك على واتساب أكون شاكر.`);
+  const gp=GPS.fresh(),toCur=gp?Math.max(2,Math.round(km(gp,geo(p))/32*60)+1):null;
+  const wa='966'+String(p.phone).slice(1),msg=encodeURIComponent(`السلام عليكم ${p.name.split(' ')[0]}، معك مندوب ${S.settings.company}. أنا في الطريق لك بطلبك${toCur?` وهوصل خلال حوالي ${toCur} دقيقة`:''}.${hasLoc?'':' لو تقدر ترسل لي موقعك (لوكيشن) على واتساب أكون شاكر.'}`);
+  const nx=rest[1],nxMin=nx?Math.round((toCur||5)+STOP+km(geo(p),geo(nx))/32*60):0,nxMsg=nx?encodeURIComponent(`السلام عليكم ${nx.name.split(' ')[0]}، معك مندوب ${S.settings.company}. طلبك معايا وهوصل لك خلال حوالي ${nxMin} دقيقة إن شاء الله. ياريت تكون جاهز للاستلام${nx.cod?` ومعاك ${nx.cod} ريال`:''}.${nx.lat?'':' ولو تقدر ترسل لي اللوكيشن.'}`):'';
   $('#app').innerHTML=`<div class="wrap stack">
     ${R.closed?`<div class="banner warn">${I.lock}<span>${ERR.CLOSED}</span></div>`:''}
     <div class="prog"><b class="n">${dn}/${n}</b><div class="bar"><i style="width:${dn/n*100}%"></i></div><span class="mut n">باقي ${fmtMin(eta)}</span></div>
@@ -748,7 +789,7 @@ function dRun(){
         <div class="grid2"><button class="${hasLoc?'ghost':'btn'}" id="lc" style="min-height:48px">${I.pin} ${hasLoc?'تغيير اللوكيشن':'ضيف لوكيشن العميل'}</button><button class="ghost" id="nt" style="min-height:48px">${I.edit} ملاحظة للعنوان</button></div>
         <div class="row" style="justify-content:space-between;align-items:center"><span class="sm mut" dir="ltr">${esc(p.phone)}</span>${rest.length>2?`<button class="ghost" id="ro" style="min-height:40px">${I.map} رتّب الباقي من مكاني</button>`:''}</div>
       </div></article>
-    ${rest[1]?`<div class="card" style="display:flex;gap:12px;align-items:center;padding:12px 14px"><b style="font-size:26px;color:${dcol(rest[1].dist)}">${rest[1].seq}</b><div><div class="sm mut">اللي بعده</div><b>${esc(rest[1].dist)}</b></div><span class="mut sm" style="margin-inline-start:auto">${I.lock} يظهر بعد الكود</span></div>`:''}
+    ${rest[1]?`<div class="card" style="display:flex;gap:12px;align-items:center;padding:12px 14px"><b style="font-size:26px;color:${dcol(rest[1].dist)}">${rest[1].seq}</b><div><div class="sm mut">اللي بعده</div><b>${esc(rest[1].dist)}</b></div><span class="mut sm" style="margin-inline-start:auto">${I.lock} يظهر بعد الكود</span><a class="ghost" href="https://wa.me/966${esc(String(nx.phone).slice(1))}?text=${nxMsg}" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;gap:4px;min-height:40px;padding:0 10px;border-radius:12px;text-decoration:none;color:var(--ink);font-size:13px;font-weight:600;border:1px solid var(--line)">${I.chat} بلّغه إني جاي</a></div>`:''}
   </div>`;
   const dk=document.createElement('div');dk.className='dock';dk.innerHTML=`<div class="in"><button class="green" id="okb">${I.ok} تم التسليم</button><button class="red" id="nob">${I.x} ما اتسلّم</button></div>`;document.body.appendChild(dk);
   $('#okb').onclick=()=>otpSheet(p);$('#nob').onclick=()=>failSheet(p);
@@ -876,12 +917,19 @@ function tabBadge(){const b=$('#cbadge');if(!b)return;const n=pendingHO().length
 
 /* ----- المتابعة المباشرة ----- */
 function aLive(){
-  $('#ab').innerHTML=`<div class="ahd"><div><p class="mut sm" style="margin:0" id="lvd"></p><h1 id="lvh"></h1></div><div class="row"><form id="fq" style="display:flex;gap:6px"><input id="q" placeholder="دوّر: جوال، رقم شحنة، اسم" style="min-height:46px;max-width:260px"><button class="btn" style="min-height:46px">بحث</button></form><button class="ghost" id="msgAll">${I.msg} رسالة لكل المناديب</button></div></div>
+  $('#ab').innerHTML=`<div class="ahd"><div><p class="mut sm" style="margin:0" id="lvd"></p><h1 id="lvh"></h1></div><div class="row"><form id="fq" style="display:flex;gap:6px"><input id="q" placeholder="دوّر: جوال، رقم شحنة، اسم" style="min-height:46px;max-width:260px"><button class="btn" style="min-height:46px">بحث</button></form><button class="ghost" id="msgAll">${I.msg} رسالة لكل المناديب</button><button class="ghost" id="rep">${I.dl} تقرير يوم (Excel)</button></div></div>
     <div class="kpis" id="lvk"></div>
     <div class="agrid"><div class="card" style="padding:12px"><div id="map"></div><p class="sm mut" style="margin:8px 4px 0">مكان كل مندوب من الـ GPS بتاعه. الرقم جوه الدائرة هو اللي سلّمه النهارده. الباهت يعني موقعه قديم.</p></div>
       <div class="card stack"><h3>تنبيهات</h3><ul class="alerts" id="lva"></ul><h3>آخر الأحداث</h3><ul class="feed" id="lvf"></ul></div></div>
     <div class="card" style="margin-top:14px"><h3 style="margin-bottom:6px">المناديب النهارده</h3><table class="stack2"><thead><tr><th>المندوب</th><th>التقدم</th><th class="r">فشل</th><th class="r">كاش النهارده</th><th>آخر نشاط</th><th>الموقع</th><th>الحالة</th></tr></thead><tbody id="lvt"></tbody></table></div>`;
   $('#msgAll').onclick=()=>msgSheet(null);
+  $('#rep').onclick=()=>sheet.open(`<h3 style="font-size:22px">تقرير يوم كامل</h3><p class="mut" style="margin:0">كل الطرود بكل المناديب: العميل، الحالة، السبب، التحصيل، كود التسليم. بيفتح في Excel.</p><label class="f">اليوم<input type="date" id="rd" value="${S.today}"></label><button class="btn big" id="rdl">${I.dl} تنزيل</button><button class="ghost" data-close>إلغاء</button>`,pn=>pn.querySelector('#rdl').onclick=async()=>{
+    const day=pn.querySelector('#rd').value,rs=runsOf(day,day);if(!rs.length)return toast('مفيش شغل في اليوم ده');pn.querySelector('#rdl').disabled=true;
+    const rows=[['المندوب','رقم الطرد','العميل','الجوال','المدينة','الحي','رقم الشحنة','التحصيل','طريقة الدفع','الحالة','السبب','الوقت','كود التسليم','لوكيشن']];
+    for(const r of rs){let x;try{x=await api('admin_run',{p_token:S.token,p_id:r.id})}catch(e){continue}const d=x?.data||{};const ps=(d.order?.length?d.order.map(i=>d.parcels[i]):d.parcels||[]).filter(Boolean);
+      for(const p of ps)rows.push([uname(r.driver_id),p.seq||'',p.name,p.phone,p.city||'',p.dist,p.track||'',p.cod||0,p.cod?(p.pay=='card'?'شبكة':'كاش'):'مدفوع',p.st=='ok'?'اتسلّم':p.st=='f'?'ما اتسلّمش':'مع المندوب',p.why||'',p.at?clock(p.at):'',p.otp||'',p.lat?`https://maps.google.com/?q=${p.lat},${p.lng}`:''])}
+    const csv='\ufeff'+rows.map(r=>r.map(v=>'"'+String(v??'').replace(/"/g,'""')+'"').join(',')).join('\r\n');
+    const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));a.download=`barq-${day}.csv`;document.body.appendChild(a);a.click();a.remove();sheet.close();toast(`اتنزّل تقرير ${rows.length-1} طرد`)});
   $('#fq').onsubmit=async e=>{e.preventDefault();const q=$('#q').value.trim();if(q.length<3)return toast('اكتب 3 حروف أو أرقام على الأقل');let r;try{r=await api('admin_find',{p_token:S.token,p_q:q})}catch(er){return toast(errMsg(er))}document.activeElement.blur();
     const ST={ok:'<span class="pill p-ok">اتسلّم</span>',f:'<span class="pill p-bad">ما اتسلّمش</span>',p:'<span class="pill p-wait">مع المندوب</span>'};
     sheet.open(`<div style="display:flex;justify-content:space-between;align-items:center"><h3 style="font-size:22px">نتايج «${esc(q)}»</h3><button class="ghost" data-close aria-label="إغلاق">${I.x}</button></div>
@@ -1075,6 +1123,14 @@ function aSettings(){
       <label class="f">لوكيشن وسط المدينة (للمدن الجديدة)<input name="loc" dir="ltr" placeholder="رابط خرائط جوجل"></label></div>
       <label class="f">الأحياء (كل حي في سطر أو بينهم فاصلة)<textarea name="d" placeholder="العليا&#10;الملز"></textarea></label><p class="err" id="ce2"></p><button class="btn" type="submit">${I.plus} إضافة</button></form>`;
   $('#ab').appendChild(cc);
+  const ac=document.createElement('div');ac.className='card stack';ac.style.marginTop='14px';
+  ac.innerHTML=`<h3>القراءة الذكية للملصقات (Gemini)</h3><p class="sm mut" style="margin:0">لو وقفت، المناديب بيكمّلوا شغلهم بالقراءة على الجوال تلقائي، وبرق بيعيد قراية الطرود لوحده أول ما ترجع. اختبرها هنا في أي وقت.</p><button class="btn" id="ait" style="justify-self:start">${I.cam} اختبرها دلوقتي</button><div id="air"></div>`;
+  $('#ab').appendChild(ac);
+  $('#ait').onclick=async()=>{const o=$('#air');o.innerHTML='<div class="spin"></div>';const c=document.createElement('canvas');c.width=900;c.height=520;const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,900,520);x.fillStyle='#000';x.textAlign='right';x.font='bold 40px sans-serif';
+    ['المستلم: أحمد محمد العتيبي','الجوال: 0551234567','الدمام - حي الفيصلية','شارع الملك سعود - مبنى 7421','الدفع عند الاستلام: 120 ريال'].forEach((t,i)=>x.fillText(t,860,80+i*90));
+    const t0=Date.now();try{S.noAI=false;const d=await readAI(c.toDataURL('image/jpeg',.9).split(',')[1]);const ok=d.phone=='0551234567';
+      o.innerHTML=`<div class="banner ${ok?'info':'warn'}">${ok?I.ok:I.warn}<span><b>${ok?'شغالة':'شغالة بس القراءة مش مظبوطة'}</b> · ${((Date.now()-t0)/1000).toFixed(1)} ثانية<br><span class="sm">${esc([d.name,d.phone,d.city,d.dist,d.cod+' ر.س'].join(' · '))}</span></span></div>`}
+    catch(e){const D=e.detail;o.innerHTML=`<div class="banner warn">${I.warn}<span><b>واقفة.</b> ${D=='NOFN'?'دالة read-label مش موجودة: اعملها Deploy في Supabase.':D=='NO_KEY'?'مفتاح Gemini مش متحط: Supabase ← Edge Functions ← Secrets ← GEMINI_API_KEY.':e.message=='NET'?'مش قادر أوصل للسيرفر، اتأكد من النت.':e.message=='QUOTA'?'وصلت الحد اليومي (400 صورة).':'رد Gemini: '+esc(String(D||e.message))}<br><span class="sm">المناديب شغالين بالقراءة على الجوال لحد ما تتصلّح.</span></span></div>`}};
   $$('[data-ct]').forEach(b=>b.onclick=()=>{const a=CITY[b.dataset.ct];sheet.open(`<h3 style="font-size:22px">أحياء ${esc(a.c)} (${a.d.length})</h3><p class="mut" style="margin:0">${a.d.map(esc).join('، ')||'مفيش أحياء متسجلة. المندوب يقدر يكتب أي حي.'}</p><button class="ghost" data-close>تمام</button>`)});
   $('#cf2').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target),c=f.get('c').trim(),ds=f.get('d').split(/[\n,،]+/).map(x=>x.trim().replace(/^حي\s+/,'')).filter(Boolean);
     let L=null;if(f.get('loc').trim()){L=await resolveLoc(f.get('loc'));if(!L)return $('#ce2').textContent='اللينك ما اتقراش'}
