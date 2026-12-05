@@ -509,6 +509,19 @@ async function ocr(file,onp){
   if(!ocrWorker)ocrWorker=await Tesseract.createWorker(['ara','eng'],1,{logger:m=>onp&&m.progress&&onp(m.status,m.progress)});
   const{data}=await ocrWorker.recognize(file);return data.text||'';
 }
+async function shrinkB64(f){const img=await createImageBitmap(f);const sc=Math.min(1,1600/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.round(img.width*sc);c.height=Math.round(img.height*sc);c.getContext('2d').drawImage(img,0,0,c.width,c.height);return c.toDataURL('image/jpeg',.85).split(',')[1]}
+async function readAI(file){
+  if(S.noAI)throw new Error('NOAI');
+  const{u,k}=cfg();const h={'apikey':k,'Content-Type':'application/json'};if(k.startsWith('eyJ'))h.Authorization='Bearer '+k;
+  const image=await shrinkB64(file);
+  const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),25000);
+  let r;try{r=await fetch(u+'/functions/v1/read-label',{method:'POST',headers:h,signal:ctl.signal,body:JSON.stringify({token:S.token,image,mime:'image/jpeg',districts:[...new Set(DIS.map(d=>d[0]))]})})}finally{clearTimeout(tm)}
+  const j=await r.json().catch(()=>({}));
+  if(r.status==404||j.error=='NO_KEY'){S.noAI=true;throw new Error('NOAI')}
+  if(!r.ok||j.error)throw new Error(j.error||'AI');
+  const ph=normPhone(j.phone);let dist=j.dist||'';if(dist&&!DM[dist]){const m=DIS.find(d=>normAr(d[0])==normAr(dist)||normAr(d[0]).replace(/^ال/,'')==normAr(dist).replace(/^ال/,''));if(m)dist=m[0]}
+  return{name:j.name||'',phone:/^05\d{8}$/.test(ph)?ph:'',dist,street:j.street||'',bno:j.bno||'',short:j.short||'',cod:+j.cod||0,item:j.item||'',track:j.track||''};
+}
 async function barcode(file){try{if(!('BarcodeDetector' in window))return '';const bd=new BarcodeDetector();const bm=await createImageBitmap(file);const r=await bd.detect(bm);return r[0]?.rawValue||''}catch(e){return ''}}
 function parseLabel(raw){
   const t=raw.replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d)),lines=t.split(/\n+/).map(s=>s.trim()).filter(Boolean),flat=t.replace(/\s+/g,' ');
@@ -535,8 +548,10 @@ function dScan(){
   if(n){const dk=document.createElement('div');dk.className='dock';dk.innerHTML=`<div class="in" style="grid-template-columns:1fr"><button class="green" id="opt">${I.map} خلّصت، رتّب مساري (${n})</button></div>`;document.body.appendChild(dk);
     $('#opt').onclick=async()=>{$('#opt').disabled=true;$('#opt').innerHTML='<span class="spin" style="width:24px;height:24px;border-width:3px"></span> برتّب أقصر مسار…';await optimize();R.phase='load';log(`رتّب مسار ${n} طرد (${R.km.toFixed(0)} كم)`);persist();render(true)}}
   $('#cam').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
-    $('#cf').innerHTML=`<div class="card" style="display:flex;gap:12px;align-items:center"><div class="spin"></div><div><b>برق بيقرأ الملصق…</b><div class="sm mut" id="op">أول مرة بتاخد وقت أطول شوية</div></div></div>`;$('#cf').scrollIntoView({behavior:'smooth',block:'center'});
-    try{const [txt,bc]=await Promise.all([ocr(f,(s,p)=>{const e2=$('#op');if(e2)e2.textContent=(s.includes('load')?'بنزّل أداة القراءة ':'بقرأ ')+Math.round(p*100)+'%'}),barcode(f)]);const d=parseLabel(txt);if(bc)d.track=bc;form(d,null)}
+    $('#cf').innerHTML=`<div class="card" style="display:flex;gap:12px;align-items:center"><div class="spin"></div><div><b>برق بيقرأ الملصق…</b><div class="sm mut" id="op">ثواني</div></div></div>`;$('#cf').scrollIntoView({behavior:'smooth',block:'center'});
+    const bcP=barcode(f);
+    try{const d=await readAI(f);const bc=await bcP;if(bc&&!d.track)d.track=bc;form(d,null);return}catch(er){if(er.message=='QUOTA')toast('وصلت الحد اليومي للقراءة الذكية');else if(er.message=='AUTH')return}
+    try{const e2=$('#op');if(e2)e2.textContent='بقرأ على الجوال…';const [txt,bc]=await Promise.all([ocr(f,(s,p)=>{const e3=$('#op');if(e3)e3.textContent=(s.includes('load')?'بنزّل أداة القراءة ':'بقرأ ')+Math.round(p*100)+'%'}),bcP]);const d=parseLabel(txt);if(bc)d.track=bc;form(d,null)}
     catch(er){form({},null);toast('ما قدرتش أقرأ الصورة، كمّل يدوي')}};
   $('#man').onclick=()=>form({},null);
   $$('[data-del]').forEach(b=>b.onclick=()=>{R.parcels.splice(+b.dataset.del,1);persist();render(true)});
